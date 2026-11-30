@@ -358,17 +358,16 @@ test("server draft has no client-forged HMAC or audit rows", () => {
   assert.equal(d.sessionId, "s1");
   assert.equal(d.currentState, "PENDING_APPROVAL");
 });
-test("approval boundary blocks unstaged, edited, CC, attachment and already-sent drafts", () => {
+test("server approval requires a server draft and a single recipient", () => {
   const d = serverDraft();
-  for (const next of [
-    { ...d, origin: "local" },
-    { ...d, body: "Changed" },
-    { ...d, to: "other@example.org" },
-    { ...d, cc: "b@example.org" },
-    { ...d, attachmentIds: ["f1"] },
-    { ...d, currentState: "SENT" },
+  for (const patch of [
+    { origin: "local" },
+    { to: "" },
+    { cc: "b@example.org" },
+    { currentState: "SENT" },
   ])
-    assert.throws(() => api.approveAndSend(next));
+    assert.throws(() => api.approveDraft({ ...d, ...patch }, [], "ws"));
+  assert.throws(() => api.sendApprovedDraft("d1", "", "ws"));
 });
 test("every valid workspace can connect to its own backend library", () => {
   assert.equal(api.apiFor("midterm"), true);
@@ -537,7 +536,7 @@ test("all document and workflow requests retain the current workspace header", a
       "2026-11-06",
       wid,
     );
-    await api.approveAndSend(serverDraft(), wid);
+    await api.approveDraft(serverDraft(), [], wid);
     assert.equal(captured.length, 6);
     for (const { init } of captured)
       assert.equal(init.headers.get("X-Workspace-ID"), wid);
@@ -583,23 +582,43 @@ test("chat sends selected docs and history using the real endpoint contract", as
     globalThis.fetch = original;
   }
 });
-test("approve-and-send uses POST and the staged content; no fake send response", async () => {
+test("approval posts the reviewed files and edits, sending posts only the pinned digest", async () => {
   const original = globalThis.fetch;
-  let captured;
+  const calls = [];
+  const digest = "c".repeat(64);
+  const file = {
+    doc_id: "notes",
+    doc_name: "notes.txt",
+    version_id: "v1",
+    file_hash: "d".repeat(64),
+  };
   globalThis.fetch = async (url, init) => {
-    captured = { url, init };
-    return new Response(
-      JSON.stringify({ status: "SENT", dispatch_mode: "local_mock" }),
-    );
+    calls.push({ url, init });
+    return new Response(JSON.stringify({ payload_hash: digest, revision: 2 }));
   };
   try {
-    const r = await api.approveAndSend(serverDraft());
-    assert.equal(r.dispatch_mode, "local_mock");
-    assert.equal(captured.init.method, "POST");
-    const url = new URL(captured.url, "http://test");
-    assert.equal(url.searchParams.get("user_confirmed"), "true");
-    assert.equal(url.searchParams.get("body"), "B");
-    assert.equal(url.searchParams.get("recipient_email"), "a@example.org");
+    const draft = {
+      ...serverDraft(),
+      revision: 1,
+      body: "Edited",
+      attachmentIds: ["notes"],
+    };
+    const approved = await api.approveDraft(draft, [file], "ws");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "/api/email/d1/approve");
+    assert.deepEqual(JSON.parse(calls[0].init.body), {
+      recipients: "a@example.org",
+      subject: "S",
+      body: "Edited",
+      revision: 1,
+      attachments: ["notes"],
+      attachment_snapshot: [file],
+      user_confirmed: true,
+    });
+    await api.sendApprovedDraft(draft.id, approved.payload_hash, "ws");
+    assert.equal(calls[1].url, "/api/email/d1/send?reviewed_digest=" + digest);
+    assert.equal(calls[1].init.method, "POST");
+    assert.equal(calls[1].init.body, undefined);
   } finally {
     globalThis.fetch = original;
   }
@@ -611,7 +630,7 @@ test("network failure stays an unconfirmed API error", async () => {
   };
   try {
     await assert.rejects(
-      api.approveAndSend(serverDraft()),
+      api.sendApprovedDraft("d1", "a".repeat(64), "ws"),
       (error) => error instanceof api.ApiError && error.status === undefined,
     );
   } finally {

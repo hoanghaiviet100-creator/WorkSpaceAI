@@ -1,7 +1,6 @@
 # backend/services/email_service.py
 # CSC10014 Feature 3: Context-Aware Email Reporting Service.
 # Encapsulates draft creation, cryptographic snapshot approval, and controlled SMTP dispatch.
-# Adheres strictly to the 5 FSM states: DRAFT, APPROVED, SENT, FAILED, DELIVERY_UNKNOWN.
 # Guarantees NFR-04: tamper-proof SHA‑256, duplicate‑send prevention, single dispatch per approved digest, no auto‑retry on DELIVERY_UNKNOWN.
 
 from __future__ import annotations
@@ -15,30 +14,26 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 import re
 import smtplib
-import socket
 from typing import Any, Dict, List, Optional, Union
 import uuid
 from uuid import UUID
 
 from backend.algorithms.email_state_machine import (
     APPROVED,
-    DELIVERY_UNKNOWN,
     DRAFT,
     FAILED,
     SENT,
     FSMStateError,
     SecurityError,
     _normalize_recipients,
-    approve_and_verify_email_send,
     approve_snapshot,
-    compute_draft_hash,
     prepare_draft_for_approval,
     validate_rfc5322_email,
     verify_and_lock_for_send,
 )
 from backend.core.config import settings
-from backend.core.guardrails import validate_email_address
 from backend.core.schemas import (
+    AttachmentSnapshot,
     EmailDraftPayload,
     EmailDraftRecord,
     EmailFSMState,
@@ -52,10 +47,13 @@ from backend.repositories.workspace_repository import WorkspaceRepository, works
 from backend.services.document_service import UPLOAD_CACHE_DIR
 
 
-def _attach_files_to_msg(
-    msg: MIMEMultipart, attachments: List[str], repository: WorkspaceRepository
-) -> None:
-    """Attach original uploads after checking their registered identity and digest."""
+def _load_attachments(
+    attachments: List[str], repository: WorkspaceRepository, msg: Optional[MIMEMultipart] = None
+) -> list[AttachmentSnapshot]:
+    """Fingerprint the same bytes and metadata that will be used for each MIME part."""
+    if len(attachments) > 20:
+        raise ValueError("At most 20 attachments can be sent.")
+    manifest = []
     remaining = 25 * 1024 * 1024
     cache_dir = UPLOAD_CACHE_DIR.resolve()
     for doc_id in attachments:
@@ -70,76 +68,29 @@ def _attach_files_to_msg(
         if len(content) > remaining:
             raise ValueError("Tổng dung lượng tệp đính kèm vượt quá 25 MiB.")
         remaining -= len(content)
-        if hashlib.sha256(content).hexdigest() != metadata.file_hash:
+        item = AttachmentSnapshot(doc_id=doc_id, version_id=metadata.version_id,
+                                  doc_name=metadata.doc_name, file_hash=hashlib.sha256(content).hexdigest())
+        if item.file_hash != metadata.file_hash:
             raise ValueError("Nội dung tệp đã thay đổi. Vui lòng tải lại bản gốc.")
-        mime_type, _ = mimetypes.guess_type(metadata.doc_name)
+        manifest.append(item)
+        if msg is None:
+            continue
+        mime_type, _ = mimetypes.guess_type(item.doc_name)
         main_type, sub_type = (mime_type or "application/octet-stream").split("/", 1)
         part = MIMEBase(main_type, sub_type)
         part.set_payload(content)
         encoders.encode_base64(part)
-        part.add_header("Content-Disposition", "attachment", filename=metadata.doc_name)
+        part.add_header("Content-Disposition", "attachment", filename=item.doc_name)
         msg.attach(part)
+    return manifest
 
 
-def send_real_email_via_smtp(
-    to_email: str,
-    subject: str,
-    body_text: str,
-    attachments: Optional[List[str]] = None,
-) -> Dict[str, Any]:
-    """
-    Sends real email via Gmail SMTP using Python standard libraries (smtplib & MIMEText).
-    Connects to smtp.gmail.com:587 with STARTTLS authentication.
-    """
-    sender = settings.gmail_sender_email.strip()
-    password = settings.gmail_app_password.strip().replace(" ", "")
+class DeliveryModeChanged(ValueError):
+    pass
 
-    if not sender:
-        raise ValueError(
-            "Chưa cấu hình tài khoản gửi! Vui lòng điền GMAIL_SENDER_EMAIL trong file .env."
-        )
-    if not password:
-        raise ValueError(
-            "Chưa cấu hình mật khẩu ứng dụng Gmail (16 ký tự)! Vui lòng điền GMAIL_APP_PASSWORD trong file .env."
-        )
 
-    clean_recipient = to_email.strip()
-    if not validate_email_address(clean_recipient):
-        raise ValueError(f"Địa chỉ email người nhận không hợp lệ theo chuẩn RFC-5322: '{clean_recipient}'")
-
-    # Construct standard multipart MIME message for robust UTF-8 encoding
-    msg = MIMEMultipart()
-    msg["From"] = sender
-    msg["To"] = clean_recipient
-    msg["Subject"] = subject
-    msg.attach(MIMEText(body_text, "plain", "utf-8"))
-
-    if attachments:
-        _attach_files_to_msg(msg, attachments, workspace_repository)
-
-    host = settings.smtp_host or "smtp.gmail.com"
-    port = int(settings.smtp_port or 587)
-    timeout_val = 90
-
-    # Connect to Gmail SMTP server (90s timeout to support attachments up to 25MB)
-    if port == 465:
-        with smtplib.SMTP_SSL(host, port, timeout=timeout_val) as server:
-            server.login(sender, password)
-            server.sendmail(sender, [clean_recipient], msg.as_string())
-    else:
-        with smtplib.SMTP(host, port, timeout=timeout_val) as server:
-            server.ehlo()
-            server.starttls()
-            server.ehlo()
-            server.login(sender, password)
-            server.sendmail(sender, [clean_recipient], msg.as_string())
-
-    return {
-        "status": "SENT",
-        "sender": sender,
-        "recipient": clean_recipient,
-        "smtp_server": f"{host}:{port}",
-    }
+def delivery_mode() -> str:
+    return "gmail_real" if settings.email_dispatch_mode == "gmail_real" else "local_mock"
 
 
 class EmailService:
@@ -227,10 +178,7 @@ class EmailService:
             raise ValueError("Email subject cannot be empty.")
 
         norm_recipients = _normalize_recipients(recipients)
-        if not norm_recipients:
-            raise ValueError("Email recipients cannot be empty.")
-
-        for r in norm_recipients.split(","):
+        for r in norm_recipients.split(",") if norm_recipients else ():
             if not validate_rfc5322_email(r):
                 raise ValueError(f"Invalid RFC-5322 recipient email address: '{r}'")
 
@@ -238,8 +186,8 @@ class EmailService:
             id=uuid.uuid4(),
             workspace_id=ws_uuid,
             recipients=recipients or norm_recipients,
-            subject=subject.strip(),
-            body=(body or "").strip(),
+            subject=subject,
+            body=body or "",
             fsm_state=EmailFSMState.DRAFT,
             sha256_digest=None,
             audit_timestamp=datetime.now(timezone.utc),
@@ -256,8 +204,11 @@ class EmailService:
         subject: Optional[str] = None,
         body: Optional[str] = None,
         attachments: Optional[List[str]] = None,
-        user_confirmed: bool = True,
-    ) -> EmailDraftRecord:
+        user_confirmed: bool = False,
+        revision: Optional[int] = None,
+        attachment_snapshot: Optional[list[AttachmentSnapshot]] = None,
+        expected_mode: Optional[str] = None,
+    ) -> EmailDraftRecord | EmailDraftPayload:
         """
         # UC-08: Review and Approve Email Snapshot.
         Validates payload, enforces explicit human confirmation, transitions to APPROVED,
@@ -266,6 +217,14 @@ class EmailService:
         stored = self.draft_repo.get(draft_id)
         if stored is None:
             raise KeyError(f"Draft with ID '{draft_id}' not found.")
+
+        current_state = stored.fsm_state or stored.state
+        if current_state not in (DRAFT, EmailState.PENDING_APPROVAL, FAILED, APPROVED):
+            raise FSMStateError(f"Cannot approve a draft in state {current_state}.")
+        if (revision is not None and revision != stored.revision) or (current_state == APPROVED and revision is None):
+            raise FSMStateError("This draft changed. Review its current version again.")
+        if not user_confirmed:
+            raise PermissionError("Explicit approval is required.")
 
         # Fall back to existing draft content if not overridden
         final_recipients = (
@@ -276,38 +235,37 @@ class EmailService:
         final_subject = subject if subject is not None else getattr(stored, "subject", "")
         final_body = body if body is not None else getattr(stored, "body", "")
 
-        state, digest = approve_snapshot(
+        ids = attachments if attachments is not None else stored.attachments
+        if attachments is None and isinstance(stored, EmailDraftPayload):
+            ids = ids or stored.attachment_ids
+        manifest = _load_attachments(ids, self.workspace_repo)
+        if attachment_snapshot is not None and attachment_snapshot != manifest:
+            raise SecurityError("Attachments changed. Review the current files again.")
+        mode = delivery_mode()
+        _, digest = approve_snapshot(
+            dispatch_mode=mode,
             recipients=final_recipients,
             subject=final_subject,
             body=final_body,
             user_confirmed=user_confirmed,
+            attachments=[item.model_dump() for item in manifest],
         )
+        if expected_mode is not None and expected_mode != mode:
+            raise DeliveryModeChanged("Email delivery mode changed. Review the draft again.")
+        stored.dispatch_mode = mode
+        stored.attachment_snapshot = manifest
 
-        # Update fields conditionally based on model type (EmailDraftRecord vs legacy EmailDraftPayload)
-        if hasattr(stored, "recipients"):
-            stored.recipients = final_recipients
-        if hasattr(stored, "recipient_email"):
-            stored.recipient_email = str(final_recipients)
-        if hasattr(stored, "subject"):
-            stored.subject = final_subject
-        if hasattr(stored, "body"):
-            stored.body = final_body
-        if attachments is not None:
-            if hasattr(stored, "attachments"):
-                stored.attachments = attachments
-            if hasattr(stored, "attachment_ids"):
-                stored.attachment_ids = attachments
-        if hasattr(stored, "fsm_state"):
-            stored.fsm_state = EmailFSMState.APPROVED
-        if hasattr(stored, "sha256_digest"):
-            stored.sha256_digest = digest
-        if hasattr(stored, "state"):
-            stored.state = EmailState.APPROVED
-        if hasattr(stored, "payload_hash"):
+        stored.subject = final_subject
+        stored.body = final_body
+        stored.attachments = ids
+        if isinstance(stored, EmailDraftPayload):
+            stored.recipient_email = _normalize_recipients(final_recipients)
+            stored.attachment_ids = ids
             stored.payload_hash = digest
-        if hasattr(stored, "audit_timestamp"):
-            stored.audit_timestamp = datetime.now(timezone.utc)
-
+        else:
+            stored.recipients = final_recipients
+            stored.sha256_digest = digest
+        self._set_draft_state(stored, EmailFSMState.APPROVED)
         self.draft_repo.save(stored)
         return stored
 
@@ -329,7 +287,10 @@ class EmailService:
             stored.audit_timestamp = now_ts
         return now_ts.isoformat()
 
-    def dispatch_email(self, draft_id: Union[UUID, str]) -> Dict[str, Any]:
+    def dispatch_email(
+        self, draft_id: Union[UUID, str], reviewed_digest: Optional[str] = None,
+        expected_mode: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         # UC-09: Send Email and Track Outcome.
         Pre-dispatch gate:
@@ -354,115 +315,83 @@ class EmailService:
         body = getattr(stored, "body", "")
         attachments = getattr(stored, "attachments", None) or getattr(stored, "attachment_ids", []) or []
 
-        # Verify integrity and duplicate-send gate (raises SecurityError or FSMStateError)
-        verify_and_lock_for_send(
-            current_state=current_state,
-            expected_digest=expected_digest,
-            recipients=recipients,
-            subject=subject,
-            body=body,
-        )
+        mode = delivery_mode()
+        if current_state == SENT:
+            raise FSMStateError("Duplicate dispatch blocked: email draft has already been sent.")
+        if current_state != APPROVED:
+            raise FSMStateError(f"Draft must be APPROVED to send (state: {current_state}).")
+        if stored.dispatch_mode != mode or (expected_mode is not None and mode != expected_mode):
+            raise DeliveryModeChanged("Email delivery mode changed. Review the draft again.")
+        if reviewed_digest is not None and reviewed_digest != expected_digest:
+            raise SecurityError("The approved version changed. Review it again.")
 
         msg = MIMEMultipart()
-        if attachments:
-            _attach_files_to_msg(msg, attachments, self.workspace_repo)
-
-        # 1. Mock Send Mode
-        if settings.email_dispatch_mode != "gmail_real":
-            ts_str = self._set_draft_state(stored, EmailFSMState.SENT)
+        try:
+            manifest = _load_attachments(attachments, self.workspace_repo, msg)
+            verify_and_lock_for_send(current_state, expected_digest, recipients, subject, body,
+                                     [item.model_dump() for item in manifest], mode)
+            if manifest != stored.attachment_snapshot:
+                raise SecurityError("The approved attachments changed. Review them again.")
+        except (SecurityError, ValueError, OSError):
+            self._set_draft_state(stored, EmailFSMState.DRAFT)
             self.draft_repo.save(stored)
+            raise
 
-            return {
-                "status": EmailFSMState.SENT.value,
-                "fsm_state": EmailFSMState.SENT.value,
-                "draft_id": str(draft_id),
-                "dispatch_mode": "local_mock",
-                "sha256_digest": expected_digest,
-                "audit_timestamp": ts_str,
-                "message": f"Email dispatched successfully (Local Mock Mode) to {recipients}.",
-            }
+        # Commit the revision-checked claim before SMTP. A worker crash leaves this draft locked.
+        self._set_draft_state(stored, EmailFSMState.SENDING)
+        self.draft_repo.save(stored)
+        outcome, error = EmailFSMState.SENT, None
+        if mode == "gmail_real":
+            outcome, error = self._send_smtp(msg, _normalize_recipients(recipients).split(","), subject, body)
+        timestamp = self._set_draft_state(stored, outcome)
+        self.draft_repo.save(stored)
+        result = {
+            "status": outcome.value, "fsm_state": outcome.value, "draft_id": str(draft_id),
+            "dispatch_mode": mode, "sha256_digest": expected_digest, "audit_timestamp": timestamp,
+        }
+        if error:
+            result["error"] = error
+        else:
+            result["message"] = "Mock send completed." if mode == "local_mock" else "SMTP accepted the message."
+            if mode == "gmail_real":
+                result.update(sender=settings.gmail_sender_email, recipient=recipients, attachments=attachments)
+        return result
 
-        # 2. Real Gmail SMTP (STARTTLS, port 587)
+    @staticmethod
+    def _send_smtp(msg: MIMEMultipart, recipients: list[str], subject: str, body: str):
         sender = settings.gmail_sender_email.strip()
         password = settings.gmail_app_password.strip().replace(" ", "")
         if not sender or not password:
-            ts_str = self._set_draft_state(stored, EmailFSMState.FAILED)
-            self.draft_repo.save(stored)
-            return {
-                "status": EmailFSMState.FAILED.value,
-                "draft_id": str(draft_id),
-                "error": "Gmail sender email or app password is not configured in environment.",
-                "audit_timestamp": ts_str,
-            }
-
-        norm_r = _normalize_recipients(recipients)
-        to_addrs = [r.strip() for r in norm_r.split(",") if r.strip()]
-
-        msg["From"] = sender
-        msg["To"] = ", ".join(to_addrs)
-        msg["Subject"] = subject
-        msg.attach(MIMEText(body, "plain", "utf-8"))
-
-        host = settings.smtp_host or "smtp.gmail.com"
-        port = int(settings.smtp_port or 587)
-        timeout_val = 90  # Extended 90s timeout to comfortably transfer large attachments
-
+            return EmailFSMState.FAILED, "Gmail sender email or app password is not configured."
+        handing_off = False
+        accepted = False
         try:
-            if port == 465:
-                with smtplib.SMTP_SSL(host, port, timeout=timeout_val) as server:
-                    server.login(sender, password)
-                    server.sendmail(sender, to_addrs, msg.as_string())
-            else:
-                with smtplib.SMTP(host, port, timeout=timeout_val) as server:
+            msg["From"], msg["To"], msg["Subject"] = sender, ", ".join(recipients), subject
+            msg.attach(MIMEText(body, "plain", "utf-8"))
+            message = msg.as_string()
+            port = int(settings.smtp_port or 587)
+            transport = smtplib.SMTP_SSL if port == 465 else smtplib.SMTP
+            with transport(settings.smtp_host or "smtp.gmail.com", port, timeout=90) as server:
+                if port != 465:
                     server.ehlo()
                     server.starttls()
                     server.ehlo()
-                    server.login(sender, password)
-                    server.sendmail(sender, to_addrs, msg.as_string())
-
-            ts_str = self._set_draft_state(stored, EmailFSMState.SENT)
-            self.draft_repo.save(stored)
-
-            return {
-                "status": EmailFSMState.SENT.value,
-                "fsm_state": EmailFSMState.SENT.value,
-                "draft_id": str(draft_id),
-                "dispatch_mode": "gmail_real",
-                "sha256_digest": expected_digest,
-                "audit_timestamp": ts_str,
-                "sender": sender,
-                "recipient": recipients,
-                "attachments": attachments,
-                "message": f"Email sent successfully via Gmail SMTP to {to_addrs}!",
-            }
-        except smtplib.SMTPAuthenticationError as exc:
-            ts_str = self._set_draft_state(stored, EmailFSMState.FAILED)
-            self.draft_repo.save(stored)
-            return {
-                "status": EmailFSMState.FAILED.value,
-                "draft_id": str(draft_id),
-                "error": f"SMTP Authentication Error: {str(exc)}",
-                "audit_timestamp": ts_str,
-            }
-        except (socket.timeout, smtplib.SMTPServerDisconnected) as exc:
-            # CRITICAL NFR-04: Mark DELIVERY_UNKNOWN without auto-retries
-            ts_str = self._set_draft_state(stored, EmailFSMState.DELIVERY_UNKNOWN)
-            self.draft_repo.save(stored)
-            return {
-                "status": EmailFSMState.DELIVERY_UNKNOWN.value,
-                "draft_id": str(draft_id),
-                "error": f"SMTP timeout or server disconnected. State marked DELIVERY_UNKNOWN. Automatic retries prohibited: {str(exc)}",
-                "audit_timestamp": ts_str,
-            }
+                server.login(sender, password)
+                handing_off = True
+                refused = server.sendmail(sender, recipients, message)
+                if refused:
+                    return EmailFSMState.DELIVERY_UNKNOWN, "SMTP accepted only some recipients. Check delivery."
+                accepted = True
         except Exception as exc:
-            ts_str = self._set_draft_state(stored, EmailFSMState.FAILED)
-            self.draft_repo.save(stored)
-            return {
-                "status": EmailFSMState.FAILED.value,
-                "draft_id": str(draft_id),
-                "error": f"SMTP delivery failure: {str(exc)}",
-                "audit_timestamp": ts_str,
-            }
+            # QUIT can fail after the relay has already accepted DATA.
+            if accepted:
+                return EmailFSMState.SENT, None
+            if isinstance(exc, smtplib.SMTPAuthenticationError):
+                return EmailFSMState.FAILED, f"SMTP Authentication Error: {exc}"
+            if handing_off and not isinstance(exc, (smtplib.SMTPResponseException, smtplib.SMTPRecipientsRefused)):
+                return EmailFSMState.DELIVERY_UNKNOWN, "DELIVERY_UNKNOWN: SMTP handoff was not confirmed."
+            return EmailFSMState.FAILED, f"SMTP delivery failure: {exc}"
+        return EmailFSMState.SENT, None
 
     def approve_and_send(
         self,
@@ -471,13 +400,13 @@ class EmailService:
         subject: str,
         body: str,
         attachments: Optional[List[str]] = None,
-        user_confirmed: bool = True,
+        user_confirmed: bool = False,
     ) -> Dict[str, Any]:
         """
         Backward-compatibility convenience method:
         Approves draft snapshot and dispatches in one coordinated invocation.
         """
-        self.approve_draft_snapshot(
+        approved = self.approve_draft_snapshot(
             draft_id=draft_id,
             recipients=recipient_email,
             subject=subject,
@@ -485,7 +414,7 @@ class EmailService:
             attachments=attachments,
             user_confirmed=user_confirmed,
         )
-        return self.dispatch_email(draft_id=draft_id)
+        return self.dispatch_email(draft_id, getattr(approved, "sha256_digest", None) or approved.payload_hash)
 
 
 # Singleton instance
@@ -501,7 +430,7 @@ def handle_email_approve_request(
     recipient_email: str,
     subject: str,
     body: str,
-    user_confirmed: bool = True,
+    user_confirmed: bool = False,
 ) -> Dict[str, Any]:
     return email_service.approve_and_send(
         draft_id=draft_id,

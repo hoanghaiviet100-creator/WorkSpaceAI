@@ -13,7 +13,7 @@ Feature 3 provides human-in-the-loop, cryptographically secured academic and pro
 
 ### FSM State Transitions
 ```text
-  [DRAFT] ──(approve_snapshot)──> [APPROVED] ──(dispatch_email)──> [SENT] (Terminal)
+  [DRAFT] ──(approve_snapshot)──> [APPROVED] ──(claim)──> [SENDING] ──> [SENT] (Terminal)
      │                                │                                │
      │                                ├──(tamper detected)────────────> [DRAFT] (revocation)
      │                                ├──(auth error)─────────────────> [FAILED]
@@ -21,9 +21,10 @@ Feature 3 provides human-in-the-loop, cryptographically secured academic and pro
 ```
 
 - **`DRAFT`**: Initial mutable draft state created from chat or direct composition.
-- **`APPROVED`**: Cryptographically locked snapshot with a canonical SHA-256 digest over the normalized tuple `(recipients, subject, body)`. Requires explicit human confirmation (`user_confirmed=True`).
+- **`APPROVED`**: Cryptographically locked snapshot with a canonical SHA-256 digest over the recipient addresses, exact subject and body, and ordered attachment manifest (ID, version, display name and content hash). Requires explicit human confirmation (`user_confirmed=True`).
 - **`SENT`**: Terminal state. Message accepted by the SMTP relay. Duplicate sends are strictly prohibited (`FSMStateError`).
 - **`FAILED`**: Delivery rejected due to authentication or invalid parameters (`SMTPAuthenticationError`).
+- **`SENDING`** records the atomic SQLite claim before transport. An interrupted worker leaves this draft locked for manual reconciliation.
 - **`DELIVERY_UNKNOWN`**: Network timeout or disconnection during SMTP handoff. In accordance with **NFR-04**, automatic retries are strictly prohibited to prevent duplicate transmission.
 
 ---
@@ -85,7 +86,8 @@ curl -X POST http://localhost:8000/api/email/e4b2c1a0-9f3e-4b2c-8d1a-0f3e4b2c8d1
 
 #### 3. Send Approved Email (`POST /api/email/{draft_id}/send`)
 ```bash
-curl -X POST http://localhost:8000/api/email/e4b2c1a0-9f3e-4b2c-8d1a-0f3e4b2c8d1a/send
+# Use sha256_digest from the approval response (payload_hash for chat drafts).
+curl -X POST "http://localhost:8000/api/email/e4b2c1a0-9f3e-4b2c-8d1a-0f3e4b2c8d1a/send?reviewed_digest=${APPROVED_DIGEST}"
 ```
 *Expected JSON Response (HTTP 200):*
 ```json
