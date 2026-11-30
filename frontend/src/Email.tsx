@@ -11,9 +11,11 @@ import { type Draft, type Source, type EvidenceKey } from "./data";
 import { Badge, Citation, Modal, Notice, EvidenceContext } from "./components";
 import {
   apiFor,
-  approveAndSend,
-  chatRequest,
-  draftFromServer,
+  approveDraft,
+  sendApprovedDraft,
+  type ReviewedFile,
+  emailDraftStatus,
+  saveEmailDraft,
   ApiError,
 } from "./api";
 import { draftPayload, validRecipient, sha256 } from "./workflow-model";
@@ -28,8 +30,15 @@ const stateLabels: Record<EmailState, string> = {
   SENT: "Server accepted",
   FAILED_RETRYABLE: "Failed · retryable",
 };
-const localReviewKey = (d: Draft) =>
-  JSON.stringify({ payload: draftPayload(d), cc: d.cc });
+type Review = {
+  draft: Draft;
+  hash: string;
+  files: ReviewedFile[];
+  mode?: string;
+  digest?: string;
+};
+const localReviewKey = (d: Draft, files: ReviewedFile[]) =>
+  JSON.stringify([d.id, draftPayload(d), d.cc, files]);
 export default function Email({
   draft,
   onChange,
@@ -45,13 +54,8 @@ export default function Email({
   workspaceId: string;
   sources: Source[];
 }) {
-  const [snapshot, setSnapshot] = useState<{
-    draft: Draft;
-    hash: string;
-  } | null>(null);
-  const [review, setReview] = useState<{ draft: Draft; hash: string } | null>(
-    null,
-  );
+  const [snapshot, setSnapshot] = useState<Review | null>(null);
+  const [review, setReview] = useState<Review | null>(null);
   const [preview, setPreview] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -73,8 +77,18 @@ export default function Email({
       mounted.current = false;
     };
   }, []);
-  const key = localReviewKey(draft);
-  const reviewed = snapshot && localReviewKey(snapshot.draft) === key;
+  const files = (draft.attachmentIds ?? []).map((doc_id) => {
+    const source = sources.find((item) => item.id === doc_id);
+    return {
+      doc_id,
+      doc_name: source?.name ?? doc_id,
+      version_id: source?.versionId ?? "",
+      file_hash: source?.fileHash ?? "",
+    };
+  });
+  const key = localReviewKey(draft, files);
+  const reviewed =
+    snapshot && localReviewKey(snapshot.draft, snapshot.files) === key;
   const lockKey = `${draft.id ?? "local"}:${draft.payloadHash ?? ""}`;
   const lock = locks[lockKey];
   const state =
@@ -85,30 +99,19 @@ export default function Email({
     lock?.status === "uncertain" ||
     state === "SENT";
   const connected = apiFor(workspaceId);
-  const sameAsServer =
-    draft.serverSnapshot &&
-    draftPayload({
-      ...draft,
-      ...draft.serverSnapshot,
-      attachmentIds: draft.attachmentIds,
-    }) === draftPayload(draft);
   const canSend =
-    connected &&
-    draft.origin === "server" &&
-    !!draft.id &&
-    !!draft.payloadHash &&
-    sameAsServer &&
-    !draft.cc.trim() &&
-    ["PENDING_APPROVAL", "FAILED_RETRYABLE", "APPROVED"].includes(state);
+    connected && draft.origin === "server" && !!draft.id && !!snapshot?.digest;
   const change = (field: keyof Draft, value: string | string[]) => {
     onChange({ ...draft, [field]: value, updatedAt: new Date().toISOString() });
     setError("");
   };
-  const saveLock = (next: Lock) => {
+  const saveLock = (next: Lock | null) => {
     const stored = JSON.parse(
       localStorage.getItem(`wai-email-submissions-${workspaceId}`) || "{}",
     );
-    const values = { ...stored, [lockKey]: next };
+    const values = { ...stored };
+    if (next) values[lockKey] = next;
+    else delete values[lockKey];
     // Persist before dispatch: a reload must not permit a second submission.
     localStorage.setItem(
       `wai-email-submissions-${workspaceId}`,
@@ -128,8 +131,70 @@ export default function Email({
       return;
     }
     const copy = structuredClone(draft);
-    const hash = await sha256(new TextEncoder().encode(draftPayload(copy)));
-    if (mounted.current) setReview({ draft: copy, hash });
+    let mode: string | undefined;
+    setBusy(true);
+    setError("");
+    try {
+      if (connected && copy.origin === "server" && copy.id) {
+        const latest = await emailDraftStatus(copy.id, workspaceId);
+        if (["SENDING", "SENT", "DELIVERY_UNKNOWN"].includes(latest.state))
+          throw new Error(
+            `Server status: ${latest.state}. Further sending is locked.`,
+          );
+        if (copy.revision !== undefined && latest.revision !== copy.revision)
+          notify(
+            "The server draft changed. Review these fields before replacing its previous version.",
+          );
+        copy.revision = latest.revision;
+        mode = latest.current_mode;
+      }
+      const hash = await sha256(new TextEncoder().encode(key));
+      if (mounted.current) setReview({ draft: copy, hash, files, mode });
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Could not open the current version.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+  const confirmReview = async () => {
+    if (!review || busy || localReviewKey(review.draft, review.files) !== key)
+      return;
+    setBusy(true);
+    setError("");
+    try {
+      if (connected && review.draft.origin === "server") {
+        const approval = await approveDraft(
+          review.draft,
+          review.files,
+          workspaceId,
+          review.mode,
+        );
+        const digest = approval.sha256_digest ?? approval.payload_hash;
+        if (!digest) throw new Error("The server did not confirm approval.");
+        onChange({
+          ...review.draft,
+          revision: approval.revision,
+          currentState: "APPROVED",
+        });
+        setSnapshot({ ...review, digest });
+      } else {
+        setSnapshot(review);
+      }
+      setReview(null);
+      notify("Review saved for this version.");
+    } catch (err) {
+      setReview(null);
+      setSnapshot(null);
+      setError(
+        err instanceof Error ? err.message : "Could not approve this version.",
+      );
+    } finally {
+      setBusy(false);
+    }
   };
   const submit = async () => {
     if (!reviewed || !canSend || blocked || sending.current) return;
@@ -147,7 +212,11 @@ export default function Email({
       return;
     }
     try {
-      const result = await approveAndSend(snapshot!.draft, workspaceId);
+      const result = await sendApprovedDraft(
+        draft.id!,
+        snapshot!.digest!,
+        workspaceId,
+      );
       if (result.status === "SENT") {
         saveLock({ status: "sent", mode: result.dispatch_mode });
         if (mounted.current) {
@@ -163,6 +232,10 @@ export default function Email({
               : "The server accepted the email submission.",
           );
         }
+      } else if (result.status === "FAILED") {
+        saveLock(null);
+        setSnapshot(null);
+        setError(result.error ?? "Sending failed. Review before trying again.");
       } else {
         saveLock({ status: "uncertain" });
         if (mounted.current)
@@ -171,12 +244,18 @@ export default function Email({
           );
       }
     } catch (err) {
-      // The API has no operation-status endpoint. Never turn a timeout into SENT or blindly retry.
-      saveLock({ status: "uncertain" });
-      if (mounted.current)
+      if (err instanceof ApiError && [409, 412].includes(err.status ?? 0)) {
+        saveLock(null);
+        setSnapshot(null);
+        setError(err.message);
+      } else {
+        saveLock({ status: "uncertain" });
         setError(
-          `${err instanceof Error ? err.message : "Submission not confirmed."} ${err instanceof ApiError && err.status ? "The server rejected or could not complete this request." : "The delivery outcome is unknown."}`,
+          err instanceof Error
+            ? err.message
+            : "Delivery could not be confirmed.",
         );
+      }
     } finally {
       sending.current = false;
       if (mounted.current) setBusy(false);
@@ -388,13 +467,13 @@ export default function Email({
             </h2>
             <p>
               {reviewed
-                ? `Local SHA-256 · ${snapshot.hash.slice(0, 16)}…`
+                ? `${snapshot.digest ? "Server" : "Local"} SHA-256 · ${(snapshot.digest ?? snapshot.hash).slice(0, 16)}…`
                 : "Check the recipient, message and attachment list together."}
             </p>
           </div>
           <button
             className="button primary"
-            disabled={busy}
+            disabled={blocked}
             onClick={openReview}
           >
             {reviewed ? "View reviewed snapshot" : "Review exact version"}
@@ -405,8 +484,7 @@ export default function Email({
         {lock?.status === "uncertain" || lock?.status === "pending" ? (
           <Notice>
             Submission outcome needs checking. Sending is locked for this draft.
-            The current server does not provide an operation lookup; confirm the
-            result on the server before creating a replacement.
+            Check the server audit log for the delivery state.
           </Notice>
         ) : null}
         <div className="send-controls">
@@ -429,21 +507,22 @@ export default function Email({
               ? "Submitting…"
               : state === "SENT"
                 ? "Submission completed"
-                : "Approve & send"}
+                : "Send approved email"}
           </button>
         </div>
-        {connected && !sameAsServer && !blocked && (
+        {connected && draft.origin !== "server" && !blocked && (
           <Notice tone="neutral">
-            This version is not staged on the server. Keep the local draft or
-            request a new server-generated draft and review its content.
+            This version is not staged on the server. Save the draft to the
+            server to approve it.
           </Notice>
         )}
-        {connected && !blocked && (
+        {connected && draft.origin !== "server" && !blocked && (
           <button
             className="button"
             disabled={
               busy ||
-              !validRecipient(draft.to) ||
+              (!!draft.to && !validRecipient(draft.to)) ||
+              !draft.subject.trim() ||
               !draft.body.trim() ||
               !!draft.cc.trim()
             }
@@ -451,34 +530,17 @@ export default function Email({
               setBusy(true);
               setError("");
               try {
-                const result = await chatRequest(
-                  `Draft an email. Subject: ${draft.subject}\nRequest: ${draft.body}`,
-                  sources
-                    .filter((s) => s.selected && s.origin === "server")
-                    .map((s) => s.id),
-                  [],
-                  draft.to,
-                  undefined,
-                  workspaceId,
-                );
-                if (!result.draft)
-                  throw new Error(
-                    result.message || "The server did not create a draft.",
-                  );
-                const next = {
-                  ...draftFromServer(
-                    result.draft,
-                    draft.sessionId ?? "",
-                    { name: draft.context ?? "Email" },
-                  ),
-                  attachmentIds: draft.attachmentIds ?? [],
-                };
+                const saved = await saveEmailDraft(draft, workspaceId);
                 if (mounted.current) {
-                  onChange(next);
+                  onChange({
+                    ...draft,
+                    id: saved.id,
+                    revision: saved.revision,
+                    origin: "server",
+                    currentState: "PENDING_APPROVAL",
+                  });
                   setSnapshot(null);
-                  notify(
-                    "Server draft created. Review the generated content before sending.",
-                  );
+                  notify("Server draft saved.");
                 }
               } catch (err) {
                 if (mounted.current)
@@ -493,7 +555,7 @@ export default function Email({
             }}
           >
             <RefreshCw size={14} />
-            Request a new server draft
+            Save draft to server
           </button>
         )}
         <details className="email-audit">
@@ -560,20 +622,26 @@ export default function Email({
             <span>Attachments</span>
             <p>
               {review.draft.attachmentIds?.length
-                ? review.draft.attachmentIds
+                ? review.files
                     .map(
-                      (id) =>
-                        sources.find((s) => s.id === id)?.name ??
-                        `Unavailable: ${id}`,
+                      (file) =>
+                        `${file.doc_name} (${file.version_id || "unavailable"})`,
                     )
                     .join(", ")
                 : "None"}
             </p>
           </div>
+          {review.mode && (
+            <p>
+              {review.mode === "local_mock"
+                ? "Simulated delivery"
+                : "Send via Gmail SMTP"}
+            </p>
+          )}
           <p className="fingerprint">Local SHA-256 · {review.hash}</p>
           <Notice tone="neutral">
-            Any content or attachment change requires another review. Approval
-            and sending happen when you select “Approve & send”.
+            Confirm the recipient, message and attachments. After approval,
+            select “Send approved email” to send this version.
           </Notice>
           <div className="modal-actions">
             <button className="button" onClick={() => setReview(null)}>
@@ -581,14 +649,12 @@ export default function Email({
             </button>
             <button
               className="button primary"
-              disabled={localReviewKey(review.draft) !== key}
-              onClick={() => {
-                setSnapshot(review);
-                setReview(null);
-                notify(
-                  "Review saved for this version. No email has been sent.",
-                );
-              }}
+              disabled={
+                busy ||
+                blocked ||
+                localReviewKey(review.draft, review.files) !== key
+              }
+              onClick={confirmReview}
             >
               Confirm review
             </button>

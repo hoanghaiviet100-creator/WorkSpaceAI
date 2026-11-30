@@ -54,13 +54,14 @@ from backend.repositories.workspace_repository import WorkspaceRepository
 
 class TestFeature3EmailReporting(unittest.TestCase):
     def setUp(self):
-        draft_repository.clear()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        repository_path = patch.object(draft_repository, "db_path", Path(directory.name) / "drafts.db")
+        repository_path.start()
+        self.addCleanup(repository_path.stop)
         settings.email_dispatch_mode = "local_mock"
         self.client = TestClient(app)
         self.test_ws_id = uuid.uuid4()
-
-    def tearDown(self):
-        draft_repository.clear()
 
     def test_uploaded_document_survives_mock_send_and_changed_content_is_rejected(self):
         repo = WorkspaceRepository()
@@ -159,7 +160,7 @@ class TestFeature3EmailReporting(unittest.TestCase):
 
         # Whitespace tolerance in inputs
         hash4 = compute_draft_hash(["  a@domain.com  ", "b@domain.com"], "  Sprint Update  ", "  Body text  ")
-        self.assertEqual(hash1, hash4, "Hash must strip extraneous outer whitespace.")
+        self.assertNotEqual(hash1, hash4, "Whitespace in the message belongs to the approved content.")
 
         # Content sensitivity: altering any field changes the hash
         hash_diff_body = compute_draft_hash(["a@domain.com", "b@domain.com"], "Sprint Update", "Tampered Body")
@@ -391,14 +392,14 @@ class TestFeature3EmailReporting(unittest.TestCase):
         self.assertEqual(audit_entries[0]["fsm_state"], "APPROVED")
 
         # 4. POST /api/email/{draft_id}/send
-        res_send = self.client.post(f"/api/email/{draft_id}/send")
+        res_send = self.client.post(f"/api/email/{draft_id}/send", params={"reviewed_digest": approved_data["sha256_digest"]})
         self.assertEqual(res_send.status_code, 200)
         send_data = res_send.json()
         self.assertEqual(send_data["status"], "SENT")
 
         # 5. Duplicate send rejected -> 400
-        res_dup = self.client.post(f"/api/email/{draft_id}/send")
-        self.assertEqual(res_dup.status_code, 400)
+        res_dup = self.client.post(f"/api/email/{draft_id}/send", params={"reviewed_digest": approved_data["sha256_digest"]})
+        self.assertEqual(res_dup.status_code, 409)
         self.assertIn("already been sent", res_dup.json()["detail"])
 
 

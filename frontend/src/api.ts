@@ -9,7 +9,6 @@ import {
   recipientAddress,
   sourceFromServer,
   validRecipient,
-  draftPayload,
 } from "./workflow-model";
 
 const env = import.meta.env;
@@ -108,6 +107,7 @@ export type ChatResponse = {
   thinking?: string;
   draft?: {
     draft_id: string;
+    revision?: number;
     recipient_email: string;
     subject: string;
     body: string;
@@ -248,6 +248,7 @@ export function draftFromServer(
   const attachmentIds = row.attachment_ids ?? [];
   return {
     id: row.draft_id,
+    revision: row.revision,
     sessionId,
     to: row.recipient_email,
     cc: "",
@@ -274,75 +275,83 @@ export function draftFromServer(
     context: w.name,
   };
 }
-export function approveAndSend(draft: Draft, workspaceId?: string) {
+export function saveEmailDraft(draft: Draft, workspaceId: string) {
+  return request<{ id: string; revision: number }>(
+    "/email/draft",
+    json({
+      workspace_id: workspaceId,
+      recipients: recipientAddress(draft.to),
+      subject: draft.subject,
+      body: draft.body,
+      attachments: draft.attachmentIds ?? [],
+    }),
+    workspaceId,
+  );
+}
+export function emailDraftStatus(id: string, workspaceId: string) {
+  return request<{
+    revision: number;
+    state: string;
+    current_mode: string;
+    dispatch_mode?: string;
+  }>(`/email/${encodeURIComponent(id)}/status`, {}, workspaceId);
+}
+
+export type ReviewedFile = {
+  doc_id: string;
+  doc_name: string;
+  version_id: string;
+  file_hash: string;
+};
+export function approveDraft(
+  draft: Draft,
+  files: ReviewedFile[],
+  workspaceId: string,
+  expectedMode?: string,
+) {
   if (
     !draft.id ||
     draft.origin !== "server" ||
-    !draft.serverSnapshot ||
-    !draft.payloadHash
-  )
-    throw new ApiError("Create a server draft before sending.");
-  if (
     !validRecipient(draft.to) ||
     draft.cc.trim() ||
-    draftPayload({
-      ...draft,
-      ...draft.serverSnapshot,
-      attachmentIds: draft.attachmentIds,
-    }) !== draftPayload(draft)
+    draft.currentState === "SENT"
   )
-    throw new ApiError(
-      "This version cannot be submitted. Review the draft snapshot before sending.",
-    );
-  if (
-    !["PENDING_APPROVAL", "APPROVED", "FAILED_RETRYABLE"].includes(
-      draft.currentState ?? "IDLE",
-    )
-  )
-    throw new ApiError("This draft is not awaiting approval.");
-  const params = new URLSearchParams({
-    recipient_email: recipientAddress(draft.to),
-    subject: draft.subject,
-    body: draft.body,
-    user_confirmed: "true",
-  });
-  if (draft.attachmentIds?.length) {
-    for (const a of draft.attachmentIds) {
-      params.append("attachments", a);
-    }
-  }
-  // This route approves AND sends. The button must explicitly describe both actions.
+    throw new ApiError("Review a server draft with one valid recipient.");
   return request<{
-    status: EmailState;
-    dispatch_mode?: string;
-    message?: string;
-    sent_at?: string;
+    payload_hash?: string;
+    sha256_digest?: string;
+    revision: number;
   }>(
-    `/email/approve/${encodeURIComponent(draft.id)}?${params}`,
-    {
-      method: "POST",
-    },
+    `/email/${encodeURIComponent(draft.id)}/approve`,
+    json({
+      recipients: recipientAddress(draft.to),
+      subject: draft.subject,
+      body: draft.body,
+      attachments: files.map((file) => file.doc_id),
+      attachment_snapshot: files,
+      revision: draft.revision,
+      expected_mode: expectedMode,
+      user_confirmed: true,
+    }),
     workspaceId,
   );
 }
 
-export const getEmailConnection = () =>
-  request<{ mode: "local_mock" | "gmail_real"; configured: boolean }>(
-    "/email/connection",
-  );
-
-export const sendStudioEmail = (
-  draftId: string,
+export function sendApprovedDraft(
+  id: string,
+  digest: string,
   workspaceId: string,
-  mode: "local_mock" | "gmail_real",
-) =>
-  request<{
+) {
+  if (!id || !/^[a-f0-9]{64}$/.test(digest))
+    throw new ApiError("Review this version before sending.");
+  return request<{
     status: "SENT" | "FAILED" | "DELIVERY_UNKNOWN";
-    dispatch_mode?: "local_mock" | "gmail_real";
-    audit_timestamp?: string;
+    dispatch_mode?: string;
+    sent_at?: string;
     error?: string;
   }>(
-    `/email/studio/${encodeURIComponent(draftId)}/send?expected_mode=${mode}`,
+    `/email/${encodeURIComponent(id)}/send?reviewed_digest=${digest}`,
     { method: "POST" },
     workspaceId,
   );
+}
