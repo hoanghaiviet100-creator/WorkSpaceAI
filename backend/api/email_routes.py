@@ -18,10 +18,12 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
 from backend.algorithms.email_state_machine import FSMStateError, SecurityError
-from backend.core.config import settings
-from backend.core.schemas import ApproveDraftRequest, CreateDraftRequest, EmailDraftPayload, EmailDraftRecord
-from backend.services.email_service import DeliveryModeChanged, delivery_mode
 from backend.api.workspace import ScopedEmail
+from backend.core.config import settings
+from backend.core.guardrails import detect_prompt_injection
+from backend.core.schemas import ApproveDraftRequest, CreateDraftRequest, EmailDraftPayload, EmailDraftRecord
+from backend.providers.llm_provider import EmailDraftUnavailable
+from backend.services.email_service import DeliveryModeChanged, delivery_mode
 
 class GenerateEmailRequest(BaseModel):
     prompt: str
@@ -36,12 +38,14 @@ def generate_email_endpoint(email_service: ScopedEmail, prompt: Optional[str] = 
     effective_prompt = (req.prompt if req else None) or prompt or ""
     if not effective_prompt.strip():
         raise HTTPException(status_code=400, detail="prompt is required")
+    if detect_prompt_injection(effective_prompt)[0]:
+        raise HTTPException(status_code=400, detail="Request blocked by the prompt-injection safeguard.")
     try:
         subject, body = email_service.provider.generate_email_draft(effective_prompt, [])
         draft = email_service.create_draft(subject=subject, body=body, recipients="")
         return {"subject": draft.subject, "body": draft.body, "draft_id": str(draft.id)}
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+    except EmailDraftUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.get("/connection")

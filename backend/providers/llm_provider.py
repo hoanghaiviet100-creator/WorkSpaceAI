@@ -16,6 +16,10 @@ from backend.providers.prompts import (
 )
 
 
+class EmailDraftUnavailable(RuntimeError):
+    """The selected model could not produce a usable email draft."""
+
+
 def _safe_parse_json(text: str) -> Optional[dict]:
     """
     Safely extracts and parses JSON object from LLM response,
@@ -607,8 +611,7 @@ class LLMProvider:
         recipient_email: Optional[str] = None,
     ) -> Tuple[str, str]:
         """
-        Generates a fully dynamic email subject and body from the user's prompt.
-        Uses LLM (Gemini or Ollama) – NO static template fallback.
+        Generate an email draft with the explicitly selected provider.
         """
         prompt = build_email_prompt(query, chunks, recipient_email)
 
@@ -645,28 +648,20 @@ class LLMProvider:
                         return subj, body
             return None
 
-        # 1. Try Gemini (preferred – usually faster and higher quality)
-        if self.is_gemini_configured():
-            try:
-                resp_text = self.call_gemini(prompt)
-                result = _parse_subject_body(resp_text or "")
-                if result:
-                    return result
-            except Exception:
-                pass
+        provider = settings.llm_provider.lower()
+        if provider in ("mock", "offline"):
+            return self._generate_email_deterministic(query, recipient_email)
 
-        # 2. Try Ollama
-        if settings.llm_provider == "ollama" and self.is_ollama_online():
-            try:
-                resp_text = self.call_ollama(prompt)
-                result = _parse_subject_body(resp_text or "")
-                if result:
-                    return result
-            except Exception:
-                pass
+        if provider == "ollama":
+            result = _parse_subject_body(self.call_ollama(prompt) or "")
+        elif provider == "gemini" and self.is_gemini_configured():
+            result = _parse_subject_body(self.call_gemini(prompt) or "")
+        else:
+            result = None
 
-        # 3. Deterministic fallback – natural email without static CSC10014 template
-        return self._generate_email_deterministic(query, recipient_email)
+        if result is None:
+            raise EmailDraftUnavailable("The selected model could not draft this email. Check the model and retry, or compose it manually.")
+        return result
 
 
 
