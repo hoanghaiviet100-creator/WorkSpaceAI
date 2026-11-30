@@ -18,6 +18,20 @@ _BLANK = "[___]"
 _MATH = re.compile(r"(?:\btính\s+(?:giá trị|số|tổng|xác suất|diện tích|thể tích)|giải phương trình|chứng minh|bao nhiêu cách|\bcalculate\b|\bsolve\b)", re.I)
 _MISSING_SUBJECT = re.compile(r"\bthis function\b|\bthat function\b|hàm này|đoạn trên", re.I)
 
+# Slots from the generation instructions, distinct from literal braces in source code or math.
+_TEMPLATE_SLOT = re.compile(
+    r"\{\s*(?:title|step|term|definition(?:_[ab])?|case|answer|action|condition|field2?|"
+    r"new_value|value2|same_facts|given_step|[abmn]|_+|\.{3}|nguyên văn quy tắc đúng điều kiện)\s*\}", re.I,
+)
+
+
+def has_study_placeholder(prompt: str, *answer_fields: str, cloze_prefix: str, style: str | None = None) -> bool:
+    if any(_TEMPLATE_SLOT.search(text) for text in (prompt, *answer_fields)):
+        return True
+    if any(_BLANK in text for text in answer_fields):
+        return True
+    return _BLANK in prompt and (style == "learning" or not prompt.lstrip().startswith(cloze_prefix))
+
 
 def _flat(text: str) -> str:
     return " ".join(text.split())

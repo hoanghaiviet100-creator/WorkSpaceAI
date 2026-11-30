@@ -282,15 +282,23 @@ class FlashcardActionRequest(StrictModel):
 # Serialization Helpers (Q06 Secret/Quote Non-Leak Guarantees)
 # ---------------------------------------------------------------------------
 
-def _serialize_source_ref(ref: SourceRef) -> dict[str, Any]:
+def _source_locator(ref: SourceRef, repo: WorkspaceRepository) -> dict[str, Any]:
+    doc = repo.documents.get(ref.doc_id)
     return {
         "doc_id": ref.doc_id,
-        "doc_version": ref.doc_version,
-        "doc_hash": ref.doc_hash,
+        "doc_name": doc.doc_name if doc else None,
         "page_number": ref.page_number,
-        "chunk_id": ref.chunk_id,
         "start_line": ref.start_line,
         "end_line": ref.end_line,
+    }
+
+
+def _serialize_source_ref(ref: SourceRef, repo: WorkspaceRepository) -> dict[str, Any]:
+    return {
+        **_source_locator(ref, repo),
+        "doc_version": ref.doc_version,
+        "doc_hash": ref.doc_hash,
+        "chunk_id": ref.chunk_id,
         "evidence_quote": ref.evidence_quote,
         "verification_status": ref.verification_status,
     }
@@ -346,15 +354,7 @@ def _serialize_set_public(
                     "prompt": q.question,
                     "options": [{"option_id": o.option_id, "text": o.text} for o in q.options],
                     # NEVER expose correct_option_id, explanation, or evidence_quote before submission!
-                    "source_locators": [
-                        {
-                            "doc_id": ref.doc_id,
-                            "page_number": ref.page_number,
-                            "start_line": ref.start_line,
-                            "end_line": ref.end_line,
-                        }
-                        for ref in q.source_refs
-                    ],
+                    "source_locators": [_source_locator(ref, repo) for ref in q.source_refs],
                     "support_status": vr.support_status if vr else "REVIEW_REQUIRED",
                     "support_code": vr.issues[0].code if (vr and vr.issues) else None,
                     "support_message": vr.issues[0].message if (vr and vr.issues) else None,
@@ -371,15 +371,7 @@ def _serialize_set_public(
                     "prompt": c.front,
                     # NEVER expose back/evidence_quote before card is flipped in practice!
                     "mastered": c.card_id in record.mastered_ids,
-                    "source_locators": [
-                        {
-                            "doc_id": ref.doc_id,
-                            "page_number": ref.page_number,
-                            "start_line": ref.start_line,
-                            "end_line": ref.end_line,
-                        }
-                        for ref in c.source_refs
-                    ],
+                    "source_locators": [_source_locator(ref, repo) for ref in c.source_refs],
                     "support_status": vr.support_status if vr else "REVIEW_REQUIRED",
                     "support_code": vr.issues[0].code if (vr and vr.issues) else None,
                     "support_message": vr.issues[0].message if (vr and vr.issues) else None,
@@ -458,6 +450,7 @@ def _flashcard_view_payload(
     session_state: StudySessionData,
     view: FlashcardFrontView | FlashcardBackView | None,
     record: StudySetData,
+    repo: WorkspaceRepository,
 ) -> dict[str, Any]:
     if view is not None:
         revealed = isinstance(view, FlashcardBackView)
@@ -466,7 +459,7 @@ def _flashcard_view_payload(
         card_id = view.card_id
         front = view.front
         back = view.back if revealed else None
-        refs = [_serialize_source_ref(r) for r in view.source_refs] if revealed else None
+        refs = [_serialize_source_ref(r, repo) for r in view.source_refs] if revealed else None
     else:
         assert isinstance(session_state.resource, FlashcardDeck)
         deck = session_state.resource
@@ -477,7 +470,7 @@ def _flashcard_view_payload(
         card_id = card.card_id
         front = card.front
         back = card.back if revealed else None
-        refs = [_serialize_source_ref(r) for r in card.source_refs] if revealed else None
+        refs = [_serialize_source_ref(r, repo) for r in card.source_refs] if revealed else None
 
     item_receipts = {it.item_id: it for it in record.validation.items}
     vr = item_receipts.get(card_id)
@@ -632,11 +625,10 @@ def generate_study_set(
         status = "REVIEW_REQUIRED"
 
     set_id = str(uuid4())
-    default_title = (
-        f"Quiz ({', '.join(selection.selected_doc_ids[:2])})"
-        if req.kind == "quiz"
-        else f"Flashcards ({', '.join(selection.selected_doc_ids[:2])})"
-    )
+    names = [context.repository.documents[doc_id].doc_name for doc_id in selection.selected_doc_ids[:2]
+             if doc_id in context.repository.documents]
+    kind_title = "Quiz" if req.kind == "quiz" else "Flashcards"
+    default_title = f"{kind_title} ({', '.join(names)})" if names else kind_title
     record = StudySetData(
         set_id=set_id,
         workspace_id=context.workspace_id,
@@ -755,7 +747,8 @@ def start_study_practice(
     # Resume existing session from durable store (including across restarts!)
     if req.session_id:
         existing = store.get_session(req.session_id, context.workspace_id, context.learner_id)
-        if existing is not None and existing.set_id == set_id:
+        if (existing is not None and existing.set_id == set_id
+                and not (req.allow_unverified_review and existing.practice_mode == "verified_subset")):
             if existing.practice_mode in ("verified_practice", "verified_subset"):
                 _, practice_svc = _hydrated_practice_service(context.repository, existing)
                 try:
@@ -771,7 +764,7 @@ def start_study_practice(
                             record.validation,
                         )
                     view = practice_svc.get_flashcard(existing.session_id, context=p_ctx)
-                    return _flashcard_view_payload(existing, view, record)
+                    return _flashcard_view_payload(existing, view, record, context.repository)
                 except PracticeError as exc:
                     raise _study_error_to_http(exc.code, str(exc)) from exc
             else:
@@ -788,7 +781,7 @@ def start_study_practice(
                         set_id,
                         record.validation,
                     )
-                return _flashcard_view_payload(existing, None, record)
+                return _flashcard_view_payload(existing, None, record, context.repository)
 
     draft_svc = F2StudyDraftService(context.repository)
     try:
@@ -842,7 +835,7 @@ def start_study_practice(
             store.save_session(state)
             record.active_session_id = state.session_id
             store.save_set(record)
-            return _flashcard_view_payload(state, view, record)
+            return _flashcard_view_payload(state, view, record, context.repository)
         except PracticeError as exc:
             raise _study_error_to_http(exc.code, str(exc)) from exc
 
@@ -899,7 +892,7 @@ def start_study_practice(
             store.save_session(state)
             record.active_session_id = state.session_id
             store.save_set(record)
-            return _flashcard_view_payload(state, view, record)
+            return _flashcard_view_payload(state, view, record, context.repository)
         except (StudyDraftError, PracticeError) as exc:
             raise _study_error_to_http(exc.code, str(exc)) from exc
 
@@ -944,7 +937,7 @@ def start_study_practice(
             set_id,
             receipt,
         )
-    return _flashcard_view_payload(state, None, record)
+    return _flashcard_view_payload(state, None, record, context.repository)
 
 
 @router.post("/practice/{session_id}/submit")
@@ -1004,7 +997,7 @@ def submit_quiz_practice(
                     "is_correct": it.is_correct,
                     "explanation": it.explanation,
                     "support_status": "SUPPORTED",
-                    "source_refs": [_serialize_source_ref(r) for r in it.source_refs],
+                    "source_refs": [_serialize_source_ref(r, context.repository) for r in it.source_refs],
                 }
                 for it in result.items
             ],
@@ -1057,7 +1050,7 @@ def submit_quiz_practice(
                     "support_status": item_receipts[it.question_id].support_status
                     if it.question_id in item_receipts
                     else "REVIEW_REQUIRED",
-                    "source_refs": [_serialize_source_ref(r) for r in it.source_refs],
+                    "source_refs": [_serialize_source_ref(r, context.repository) for r in it.source_refs],
                 }
                 for it in preview.result.items
             ],
@@ -1115,10 +1108,10 @@ def flashcard_practice_action(
             _, practice_svc = _hydrated_practice_service(context.repository, session)
             try:
                 view = practice_svc.get_flashcard(session_id, context=p_ctx)
-                return _flashcard_view_payload(session, view, record)
+                return _flashcard_view_payload(session, view, record, context.repository)
             except PracticeError as exc:
                 raise _study_error_to_http(exc.code, str(exc)) from exc
-        return _flashcard_view_payload(session, None, record)
+        return _flashcard_view_payload(session, None, record, context.repository)
 
     if session.practice_mode in ("verified_practice", "verified_subset"):
         p_repo, practice_svc = _hydrated_practice_service(context.repository, session)
@@ -1139,7 +1132,7 @@ def flashcard_practice_action(
                 store.save_session(updated_sess)
             else:
                 updated_sess = session
-            return _flashcard_view_payload(updated_sess, view, record)
+            return _flashcard_view_payload(updated_sess, view, record, context.repository)
         except PracticeError as exc:
             raise _study_error_to_http(exc.code, str(exc)) from exc
 
@@ -1159,4 +1152,4 @@ def flashcard_practice_action(
         updated = session
 
     store.save_session(updated)
-    return _flashcard_view_payload(updated, None, record)
+    return _flashcard_view_payload(updated, None, record, context.repository)

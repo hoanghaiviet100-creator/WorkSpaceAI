@@ -123,7 +123,7 @@ def test_real_adapters_request_same_json_contract_for_natural_questions(vendor):
         prompt = body["messages"][-1]["content"]
     assert json.dumps(quiz_response_schema(), ensure_ascii=False, separators=(",", ":")) in prompt
     assert "this function" in prompt and "tự đủ thông tin" in prompt
-    assert "ưu tiên dạng điền nguyên văn" not in prompt and "Không tạo câu chỉ chép nguyên văn" in prompt
+    assert "ưu tiên dạng điền nguyên văn" not in prompt and "[___]" not in prompt
     assert KEY not in prompt and "<untrusted_document_data" in prompt
 
 
