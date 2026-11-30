@@ -152,6 +152,26 @@ def test_generated_drafts_without_recipient_are_editable(mailbox, monkeypatch):
     relay.sendmail.assert_not_called()
 
 
+def test_email_drafting_uses_selected_ollama_even_when_gemini_is_configured(mailbox, monkeypatch):
+    client, relay = mailbox
+    provider = email_service.provider
+    monkeypatch.setattr(settings, "llm_provider", "ollama")
+    monkeypatch.setattr(settings, "gemini_api_key", "test-key-present")
+    local = Mock(return_value="SUBJECT: Deadline\nBODY: Please confirm the deadline.")
+    cloud = Mock()
+    monkeypatch.setattr(provider, "call_ollama", local)
+    monkeypatch.setattr(provider, "call_gemini", cloud)
+    request = {"prompt": "Draft an email asking for the deadline."}
+    draft = client.post("/api/email/generate", json=request)
+    assert draft.status_code == 200
+    assert draft.json()["subject"] == "Deadline"
+    local.return_value = None
+    assert client.post("/api/email/generate", json=request).status_code == 503
+    assert client.post("/api/chat", json={"query": "Draft an email to reader@example.org."}).status_code == 503
+    cloud.assert_not_called()
+    relay.sendmail.assert_not_called()
+
+
 def test_mock_approval_cannot_be_used_for_real_dispatch(mailbox, monkeypatch):
     client, relay = mailbox
     url = draft_url(client)

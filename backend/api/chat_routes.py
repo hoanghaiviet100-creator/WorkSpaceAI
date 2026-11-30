@@ -1,6 +1,7 @@
 from typing import Any, Dict
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from backend.core.schemas import RouteType, UserRequest
+from backend.providers.llm_provider import EmailDraftUnavailable
 from backend.services.email_service import email_service
 from backend.services.qa_service import qa_service
 from backend.services.reconciliation_service import reconciliation_service
@@ -44,7 +45,10 @@ def handle_user_request(req: UserRequest) -> Dict[str, Any]:
         return reconciliation_service.reconcile(reference_date=req.reference_date)
 
     if route == RouteType.EMAIL_FLOW:
-        return email_service.create_draft(req)
+        try:
+            return email_service.create_draft(req)
+        except EmailDraftUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     return {
         "route": route,
