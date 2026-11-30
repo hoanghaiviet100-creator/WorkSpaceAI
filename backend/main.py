@@ -13,6 +13,7 @@ from backend.api.identity import router as identity_router
 from backend.api.chat_routes import handle_user_request, router as chat_router
 from backend.api.document_routes import router as document_router
 from backend.api.email_routes import approve_email, router as email_router
+from backend.api.f2_study_routes import router as study_router
 from backend.api.runtime_routes import router as runtime_router
 from backend.repositories.account_repository import catalog
 from backend.repositories.workspace_repository import workspace_repository
@@ -28,6 +29,7 @@ app.include_router(chat_router)
 app.include_router(email_router)
 app.include_router(document_router)
 app.include_router(runtime_router)
+app.include_router(study_router)
 
 
 @app.get("/api/health", include_in_schema=False)

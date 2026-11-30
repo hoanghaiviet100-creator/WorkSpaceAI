@@ -40,6 +40,7 @@ export class ApiError extends Error {
   constructor(
     message: string,
     public status?: number,
+    public code?: string,
   ) {
     super(message);
   }
@@ -83,7 +84,7 @@ export const saveNote = (note: Workspace, revision: number) =>
 export const removeNote = (id: string, revision: number) =>
   request(`/workspace?revision=${revision}`, { method: "DELETE" }, id);
 
-async function request<T>(
+export async function request<T>(
   path: string,
   options: RequestInit = {},
   workspaceId?: string,
@@ -114,11 +115,18 @@ async function request<T>(
         clearSession();
         window.dispatchEvent(new Event("workspace-session-ended"));
       }
+      const detailObj =
+        data?.detail && typeof data.detail === "object"
+          ? (data.detail as { code?: unknown; message?: unknown })
+          : undefined;
       const detail =
         typeof data?.detail === "string"
           ? data.detail
-          : `Server request failed (${response.status}).`;
-      throw new ApiError(detail, response.status);
+          : typeof detailObj?.message === "string"
+            ? detailObj.message
+            : `Server request failed (${response.status}).`;
+      const code = typeof detailObj?.code === "string" ? detailObj.code : undefined;
+      throw new ApiError(detail, response.status, code);
     }
     if (!data || typeof data !== "object")
       throw new ApiError("The server returned an unreadable response.");
@@ -145,11 +153,30 @@ export type ServerClaim = Partial<CitationClaimRow> & {
   evidence_quote: string;
   thinking?: string;
 };
+export type ConflictPosition = {
+  doc_id: string;
+  doc_version?: string;
+  page: number;
+  line_start?: number;
+  line_end?: number;
+  quote?: string;
+};
+export type AnswerConflict = {
+  topic: string;
+  positions: ConflictPosition[];
+};
 export type ChatResponse = {
   route: RouteType;
   status: string;
   message?: string;
   answer?: string;
+  summary?: string;
+  partial_evidence?: boolean;
+  missing_aspects?: string[];
+  conflicts?: AnswerConflict[];
+  offline_extractive?: boolean;
+  provider_used?: string;
+  error_code?: string;
   grounding_score?: number;
   validated_claims?: ServerClaim[];
   hallucination_flags?: ServerClaim[];

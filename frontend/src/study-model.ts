@@ -8,6 +8,7 @@ export type StudyConfig = {
   difficulty: "easy" | "medium" | "hard";
   focus: string;
   language?: "auto" | "vi" | "en";
+  style?: "learning" | "cloze";
 };
 export type StudyCitation = {
   docId: string;
@@ -17,6 +18,7 @@ export type StudyCitation = {
   endLine: number;
   quote: string;
   docHash?: string;
+  docVersion?: string;
 };
 export type StudyItem = {
   id: string;
@@ -25,7 +27,12 @@ export type StudyItem = {
   topic: string;
   citation: StudyCitation;
   options?: string[];
+  optionIds?: string[];
   correctIndex?: number;
+  supportStatus?: "SUPPORTED" | "REVIEW_REQUIRED" | "REJECTED";
+  supportCode?: string;
+  supportMessage?: string;
+  sourceRefs?: StudyCitation[];
 };
 export type QuizProgress = {
   order: string[];
@@ -34,12 +41,21 @@ export type QuizProgress = {
 };
 export type StudySet = {
   id: string;
+  backendSetId?: string;
+  practiceSessionId?: string;
   title: string;
   createdAt: string;
   status: "generating" | "ready" | "error";
   config: StudyConfig;
   items: StudyItem[];
-  engine?: "extractive" | "sample" | "review";
+  engine?: "extractive" | "sample" | "review" | "ollama" | "gemini" | "mock";
+  offlineExtractive?: boolean;
+  isVerified?: boolean;
+  practiceMode?: "verified_practice" | "verified_subset" | "unverified_draft";
+  stale?: boolean;
+  verifiedCount?: number;
+  reviewRequiredCount?: number;
+  note?: string;
   error?: string;
   mastered?: Record<string, boolean>;
   quiz?: QuizProgress;

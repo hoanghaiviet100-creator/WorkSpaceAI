@@ -131,6 +131,11 @@ export type Message = {
   groundingScore?: number;
   routeType?: RouteType;
   rejectedClaims?: string[];
+  partialEvidence?: boolean;
+  missingAspects?: string[];
+  conflicts?: import("./api").AnswerConflict[];
+  offlineExtractive?: boolean;
+  providerUsed?: string;
   errorText?: string;
   origin?: "sample" | "server";
   suggestedQuestions?: string[];

@@ -52,24 +52,34 @@ class OllamaStudyProvider:
     def __init__(
         self, base_url: str = "http://localhost:11434", model: str = "qwen3.5:9b",
         *, transport: httpx.BaseTransport | None = None,
+        timeout_seconds: float = 60.0,
+        num_ctx: int = 8192,
+        keep_alive: str | None = None,
     ):
         url = httpx.URL(base_url)
         if url.scheme not in ("http", "https") or not url.host or url.query or url.fragment or url.userinfo:
             raise ValueError("expected a server-configured HTTP(S) Ollama base URL")
         if not isinstance(model, str) or not model.strip():
             raise ValueError("model must not be blank")
+        if timeout_seconds <= 0 or num_ctx <= 0:
+            raise ValueError("timeout_seconds and num_ctx must be positive")
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.transport = transport
+        self.timeout_seconds = float(timeout_seconds)
+        self.num_ctx = int(num_ctx)
+        self.keep_alive = keep_alive
 
     def generate_from_prompt(self, prompt: str) -> str:
-        payload = {
+        payload: dict[str, object] = {
             "model": self.model, "prompt": prompt, "stream": False, "format": "json",
-            "options": {"num_ctx": 8192, "temperature": 0.1, "top_p": 0.85, "repeat_penalty": 1.1},
+            "options": {"num_ctx": self.num_ctx, "temperature": 0.1, "top_p": 0.85, "repeat_penalty": 1.1},
         }
+        if self.keep_alive:
+            payload["keep_alive"] = self.keep_alive
         try:
             with httpx.Client(
-                timeout=httpx.Timeout(60.0, connect=2.0), transport=self.transport,
+                timeout=httpx.Timeout(self.timeout_seconds, connect=2.0), transport=self.transport,
                 follow_redirects=False,
             ) as client:
                 with client.stream("POST", self.base_url + "/api/generate", json=payload) as response:

@@ -23,9 +23,13 @@ class DeterministicQuizProvider:
     name = "deterministic"
 
     def generate(self, evidence: tuple[QuizEvidence, ...], requested_count: int) -> str:
+        from backend.algorithms.f2_definition_extraction import extract_unambiguous_definitions
+        all_sources = tuple((item.source_id, item.source_ref.evidence_quote) for item in evidence)
+        eligible_source_ids = {sid for sid, _, _ in extract_unambiguous_definitions(all_sources)}
         definitions = tuple(
             (item.source_id, item.source_ref.evidence_quote)
-            for item in evidence if item.kind == "definition"
+            for item in evidence
+            if item.kind == "definition" and item.source_id in eligible_source_ids
         )
         return json.dumps(
             {"questions": build_definition_questions(definitions, requested_count)},

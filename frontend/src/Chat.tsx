@@ -31,6 +31,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { apiFor, chatRequest, draftFromServer, selectDocuments } from "./api";
+import { MathFormula } from "./math-renderer";
 import { isVerified, featureRoute, type EngineMode } from "./schema";
 import { validRecipient, resolveCitedSource } from "./workflow-model";
 import { isRetiredThread, visibleChatMessages } from "./notebook-model";
@@ -59,117 +60,104 @@ const summarySectionIcons = [
   [/mục tiêu|phạm vi|\bobjectives?\b|\bscope\b/i, Target],
 ] as const;
 
-function formatMathSnippet(latex: string): string {
-  return latex
-    .replace(/\\frac\{([^}]+)\}\{([^}]+)\}/g, "($1)/($2)")
-    .replace(/\\Delta/g, "Δ")
-    .replace(/\\ge/g, "≥")
-    .replace(/\\le/g, "≤")
-    .replace(/\\ne/g, "≠")
-    .replace(/\\cdot/g, "·")
-    .replace(/\\times/g, "×")
-    .replace(/\\sqrt\{([^}]+)\}/g, "√($1)")
-    .replace(/\\text\{([^}]+)\}/g, "$1")
-    .replace(/\\quad/g, "   ")
-    .replace(/\\,/g, " ")
-    .trim();
+function renderInlineMarkdownAndMath(
+  line: string,
+  lineKey: string,
+): React.ReactNode {
+  const codeSegments = line.split(/(`[^`]+`)/g);
+  return codeSegments.map((seg, sIdx) => {
+    if (seg.startsWith("`") && seg.endsWith("`") && seg.length >= 2) {
+      return (
+        <code key={`${lineKey}-c-${sIdx}`} className="inline-code">
+          {seg.slice(1, -1)}
+        </code>
+      );
+    }
+
+    const boldSegments = seg.split(/(\*\*[^*]+\*\*)/g);
+    return boldSegments.map((bSeg, bIdx) => {
+      if (bSeg.startsWith("**") && bSeg.endsWith("**") && bSeg.length >= 4) {
+        return (
+          <strong key={`${lineKey}-b-${sIdx}-${bIdx}`}>
+            {renderInlineMarkdownAndMath(bSeg.slice(2, -2), `${lineKey}-bi-${sIdx}-${bIdx}`)}
+          </strong>
+        );
+      }
+
+      const italicSegments = bSeg.split(/(\*[^*]+\*)/g);
+      return italicSegments.map((iSeg, iIdx) => {
+        if (iSeg.startsWith("*") && iSeg.endsWith("*") && iSeg.length >= 2) {
+          return (
+            <em key={`${lineKey}-i-${sIdx}-${bIdx}-${iIdx}`}>
+              {iSeg.slice(1, -1)}
+            </em>
+          );
+        }
+
+        const mathSegments = iSeg.split(/(\$[^$\n]+?\$|\\\([^)\n]+?\\\))/g);
+        return mathSegments.map((mSeg, mIdx) => {
+          if (mSeg.startsWith("$") && mSeg.endsWith("$") && mSeg.length >= 3) {
+            return (
+              <MathFormula
+                key={`${lineKey}-m-${sIdx}-${bIdx}-${iIdx}-${mIdx}`}
+                tex={mSeg.slice(1, -1)}
+              />
+            );
+          }
+          if (mSeg.startsWith("\\(") && mSeg.endsWith("\\)") && mSeg.length >= 5) {
+            return (
+              <MathFormula
+                key={`${lineKey}-p-${sIdx}-${bIdx}-${iIdx}-${mIdx}`}
+                tex={mSeg.slice(2, -2)}
+              />
+            );
+          }
+          return mSeg;
+        });
+      });
+    });
+  });
 }
 
 function renderFormattedMarkdown(text: string): React.ReactNode {
   if (!text) return null;
 
-  // Split into lines first so markdown block structures (headings, bullet points) format properly
-  const lines = text.split("\n");
-  return lines.map((rawLine, lIdx) => {
-    let line = rawLine;
-
-    // Display math block: $$...$$
-    if (line.trim().startsWith("$$") && line.trim().endsWith("$$") && line.trim().length >= 4) {
-      const mathContent = line.trim().slice(2, -2).trim();
-      const readable = formatMathSnippet(mathContent);
-      return (
-        <div
-          key={lIdx}
-          className="my-2.5 p-2.5 text-center font-mono text-sm bg-neutral-100/90 dark:bg-neutral-800/90 text-indigo-700 dark:text-indigo-300 rounded-lg border border-indigo-100 dark:border-indigo-900/40 overflow-x-auto shadow-xs"
-        >
-          {readable}
-        </div>
-      );
+  // Split out display math blocks ($$...$$ or \[...\]) cleanly first
+  const blocks = text.split(/(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\])/g);
+  return blocks.map((block, blockIdx) => {
+    const trimmed = block.trim();
+    if (trimmed.startsWith("$$") && trimmed.endsWith("$$") && trimmed.length >= 4) {
+      return <MathFormula key={`blk-${blockIdx}`} tex={trimmed.slice(2, -2)} display />;
+    }
+    if (trimmed.startsWith("\\[") && trimmed.endsWith("\\]") && trimmed.length >= 4) {
+      return <MathFormula key={`blk-${blockIdx}`} tex={trimmed.slice(2, -2)} display />;
     }
 
-    let isHeading = false;
-    if (/^#{1,6}\s+/.test(line)) {
-      isHeading = true;
-      line = line.replace(/^#{1,6}\s+/, "");
-    }
-
-    // Split by inline code: `...`
-    const codeSegments = line.split(/(`[^`]+`)/g);
-    const renderedLine = codeSegments.map((seg, sIdx) => {
-      if (seg.startsWith("`") && seg.endsWith("`") && seg.length >= 2) {
-        return (
-          <code key={sIdx} className="inline-code">
-            {seg.slice(1, -1)}
-          </code>
-        );
+    const lines = block.split("\n");
+    return lines.map((rawLine, lIdx) => {
+      let line = rawLine;
+      let isHeading = false;
+      if (/^#{1,6}\s+/.test(line)) {
+        isHeading = true;
+        line = line.replace(/^#{1,6}\s+/, "");
       }
 
-      // Split by bold: **...**
-      const boldSegments = seg.split(/(\*\*[^*]+\*\*)/g);
-      return boldSegments.map((bSeg, bIdx) => {
-        if (bSeg.startsWith("**") && bSeg.endsWith("**") && bSeg.length >= 4) {
-          return (
-            <strong key={`${sIdx}-${bIdx}`}>
-              {bSeg.slice(2, -2)}
-            </strong>
-          );
-        }
-
-        // Split by italic: *...*
-        const italicSegments = bSeg.split(/(\*[^*]+\*)/g);
-        return italicSegments.map((iSeg, iIdx) => {
-          if (iSeg.startsWith("*") && iSeg.endsWith("*") && iSeg.length >= 2) {
-            return (
-              <em key={`${sIdx}-${bIdx}-${iIdx}`}>
-                {iSeg.slice(1, -1)}
-              </em>
-            );
-          }
-
-          // Split by inline math: $...$
-          const mathSegments = iSeg.split(/(\$[^$\n]+\$)/g);
-          return mathSegments.map((mSeg, mIdx) => {
-            if (mSeg.startsWith("$") && mSeg.endsWith("$") && mSeg.length >= 3) {
-              const innerMath = mSeg.slice(1, -1);
-              return (
-                <span
-                  key={`${sIdx}-${bIdx}-${iIdx}-${mIdx}`}
-                  className="font-mono text-[0.92em] font-medium text-indigo-700 dark:text-indigo-300 bg-indigo-50/80 dark:bg-indigo-950/50 px-1 py-0.5 rounded border border-indigo-200/60 dark:border-indigo-800/50 mx-0.5"
-                >
-                  {formatMathSnippet(innerMath)}
-                </span>
-              );
-            }
-            return mSeg;
-          });
-        });
-      });
+      const renderedLine = renderInlineMarkdownAndMath(line, `b${blockIdx}-l${lIdx}`);
+      return (
+        <span
+          key={`b${blockIdx}-l${lIdx}`}
+          style={{
+            display: isHeading ? "block" : "inline",
+            fontWeight: isHeading ? 700 : undefined,
+            marginTop: isHeading && lIdx > 0 ? "8px" : undefined,
+            marginBottom: isHeading ? "4px" : undefined,
+          }}
+        >
+          {renderedLine}
+          {!isHeading && lIdx < lines.length - 1 && <br />}
+        </span>
+      );
     });
-
-    return (
-      <span
-        key={lIdx}
-        style={{
-          display: isHeading ? "block" : "inline",
-          fontWeight: isHeading ? 700 : undefined,
-          marginTop: isHeading && lIdx > 0 ? "8px" : undefined,
-          marginBottom: isHeading ? "4px" : undefined,
-        }}
-      >
-        {renderedLine}
-        {!isHeading && lIdx < lines.length - 1 && <br />}
-      </span>
-    );
   });
 }
 
@@ -434,28 +422,41 @@ export default function Chat({
         }
         result.rejectedClaims = rejected;
         result.suggestedQuestions = response.suggested_questions;
+        result.partialEvidence = response.partial_evidence;
+        result.missingAspects = response.missing_aspects;
+        result.conflicts = response.conflicts;
+        result.offlineExtractive = response.offline_extractive;
+        result.providerUsed = response.provider_used;
         if (response.thinking) {
           result.thinking = response.thinking;
         } else if (response.validated_claims?.[0]?.thinking) {
           result.thinking = response.validated_claims[0].thinking;
         }
         let draft: Draft | undefined;
-        if (response.draft) {
+        if (response.status === "PROVIDER_ERROR") {
+          result.state = "error";
+          result.errorText =
+            response.message ??
+            "Model provider is unavailable. Check your active provider or switch manually in settings.";
+        } else if (response.draft) {
           draft = draftFromServer(response.draft, thread.id, workspace);
           result.state = "draft";
           result.mode = "Email";
+        } else if (response.status === "CLARIFICATION_NEEDED") {
+          result.state = "abstention";
+          result.answerText = response.message;
         } else if (response.route === "QA_FLOW") {
           result.state =
             result.evidenceIds.length || response.status === "CONVERSATION"
               ? "answer"
               : "abstention";
-          result.answerText = result.evidenceIds.length
-            ? response.status === "SUMMARY_GENERATED"
-              ? response.message
-              : undefined
-            : response.message;
+          result.answerText =
+            response.status === "SUMMARY_GENERATED"
+              ? (response.answer ?? response.summary ?? response.message)
+              : (response.answer ?? response.message);
         } else {
           result.answerText =
+            response.answer ??
             response.message ??
             "The server needs more information before continuing.";
         }
@@ -543,8 +544,8 @@ export default function Chat({
             cc: withRecipients ? initialEmail.cc : "",
             subject: `[${w.name}] ${request.trim().slice(0, 65)}`,
             body: evidenceIds.length
-              ? `Dear ${withRecipients ? "Mr. Đức, Mr. Hào, and Mr. Quân" : "recipient"},\n\n${evidenceIds.map((id) => w.evidence[id].finding).join("\n\n")}\n\nCould you please clarify these points?\n\nThank you for your guidance.\n\nBest regards,\nPhạm Gia Khiêm`
-              : `Hello,\n\nI’m writing about the following request:\n${request.trim()}\n\nPlease let me know what information you need from our team.\n\nBest regards,\nPhạm Gia Khiêm`,
+              ? `Hello,\n\n${evidenceIds.map((id) => w.evidence[id].finding).join("\n\n")}\n\nCould you please confirm or clarify these points?\n\nThank you.\n\nBest regards,\nWorkspace member`
+              : `Hello,\n\nI’m writing about the following request:\n${request.trim()}\n\nPlease let me know what information you need from our team.\n\nBest regards,\nWorkspace member`,
             evidenceIds,
           };
           next.threads = next.threads.map((t) =>
@@ -567,10 +568,12 @@ export default function Chat({
   const handoff = (m: Message) =>
     onEmailHandoff({
       question: m.request,
-      answer: m.evidenceIds
-        .map((id) => workspace.evidence[id]?.finding)
-        .filter(Boolean)
-        .join("\n"),
+      answer:
+        m.answerText ||
+        m.evidenceIds
+          .map((id) => workspace.evidence[id]?.finding)
+          .filter(Boolean)
+          .join("\n"),
       evidenceIds: m.evidenceIds,
       sourceIds: m.sourceIds,
     });
@@ -758,8 +761,31 @@ export default function Chat({
                           </div>
                         </details>
                       )}
+                      {m.offlineExtractive && (
+                        <Badge tone="neutral">Offline extractive mode</Badge>
+                      )}
                       {m.answerText && (
-                        <p className="server-answer-text">{renderFormattedMarkdown(m.answerText)}</p>
+                        <div className="server-answer-text">
+                          {renderFormattedMarkdown(m.answerText)}
+                        </div>
+                      )}
+                      {!!m.conflicts?.length && (
+                        <Notice tone="warning">
+                          <strong>Conflicting statements detected across sources</strong>
+                          <ul>
+                            {m.conflicts.slice(0, 3).map((cf, cfIdx) => (
+                              <li key={cfIdx}>
+                                <strong>{cf.topic}:</strong>{" "}
+                                {cf.positions
+                                  .map(
+                                    (p) =>
+                                      `${p.doc_id}${p.doc_version ? ` (${p.doc_version})` : ""} p.${p.page}`,
+                                  )
+                                  .join(" vs ")}
+                              </li>
+                            ))}
+                          </ul>
+                        </Notice>
                       )}
                       {m.groundingScore !== undefined && !notebook && (
                         <p className="small muted">
@@ -826,13 +852,19 @@ export default function Chat({
                           </Notice>
                         );
                       })}
-                      {!!m.rejectedClaims?.length && (
+                      {(!!m.rejectedClaims?.length || !!m.missingAspects?.length) && (
                         <Notice tone="neutral">
-                          {m.rejectedClaims.length} unsupported claim
-                          {m.rejectedClaims.length === 1
-                            ? " was"
-                            : "s were"}{" "}
-                          excluded from this answer.
+                          {m.partialEvidence
+                            ? "Partial evidence: verified claims kept below; "
+                            : ""}
+                          {m.rejectedClaims?.length
+                            ? `${m.rejectedClaims.length} unsupported claim${m.rejectedClaims.length === 1 ? " was" : "s were"} excluded.`
+                            : ""}
+                          {!!m.missingAspects?.length && (
+                            <div className="small muted">
+                              {m.missingAspects.slice(0, 3).join(" · ")}
+                            </div>
+                          )}
                         </Notice>
                       )}
                       <div className="answer-footer">
@@ -1292,7 +1324,7 @@ function UserMessage({
         </time>
         <Badge>{message.mode}</Badge>
         <span className="avatar" aria-hidden="true">
-          GK
+          Me
         </span>
       </div>
       <p className="question-bubble">{message.request}</p>

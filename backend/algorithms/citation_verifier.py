@@ -302,3 +302,328 @@ def verify_citations(
         hallucination_flags=flagged,
         grounding_score=score,
     )
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Claim-to-Evidence Support Verification (Pure Python Stdlib)
+# ---------------------------------------------------------------------------
+
+_UNIT_ALIASES: Dict[str, str] = {
+    "trang": "pages",
+    "page": "pages",
+    "pages": "pages",
+    "tr": "pages",
+    "ngay": "days",
+    "ngày": "days",
+    "day": "days",
+    "days": "days",
+    "tuan": "weeks",
+    "tuần": "weeks",
+    "week": "weeks",
+    "weeks": "weeks",
+    "thang": "months",
+    "tháng": "months",
+    "month": "months",
+    "months": "months",
+    "nam": "years",
+    "năm": "years",
+    "year": "years",
+    "years": "years",
+    "gio": "hours",
+    "giờ": "hours",
+    "hour": "hours",
+    "hours": "hours",
+    "hr": "hours",
+    "hrs": "hours",
+    "h": "hours",
+    "phut": "minutes",
+    "phút": "minutes",
+    "minute": "minutes",
+    "minutes": "minutes",
+    "min": "minutes",
+    "giay": "seconds",
+    "giây": "seconds",
+    "second": "seconds",
+    "seconds": "seconds",
+    "sec": "seconds",
+    "s": "seconds",
+    "ms": "ms",
+    "diem": "points",
+    "điểm": "points",
+    "point": "points",
+    "points": "points",
+    "pts": "points",
+    "%": "%",
+    "percent": "%",
+    "phan tram": "%",
+    "phần trăm": "%",
+    "kb": "kb",
+    "mb": "mb",
+    "gb": "gb",
+    "tb": "tb",
+    "mib": "mib",
+    "gib": "gib",
+    "c": "c",
+    "°c": "c",
+    "celsius": "c",
+    "f": "f",
+    "°f": "f",
+    "fahrenheit": "f",
+    "k": "k",
+    "kelvin": "k",
+    "kg": "kg",
+    "g": "g",
+    "mg": "mg",
+    "km": "km",
+    "m": "m",
+    "cm": "cm",
+    "mm": "mm",
+    "vnd": "vnd",
+    "vnđ": "vnd",
+    "đ": "vnd",
+    "usd": "usd",
+    "$": "usd",
+}
+
+_STRIP_CITATION_BRACKETS = re.compile(r"\[[^\[\]]*?(?:trang|page|dòng|line|p\.)[^\[\]]*?\]", re.IGNORECASE)
+_LIST_PREFIX = re.compile(r"(?m)^(?:\s*#{1,6}\s+\d+\.|\s*(?:[-*•]\s*)?\d+[.)]\s+)")
+_UNIT_ALT = "|".join(sorted((re.escape(u) for u in _UNIT_ALIASES), key=len, reverse=True))
+_NUM_WITH_UNIT = re.compile(
+    rf"(?:(?<=^)|(?<=[\s(\[:,;]))(-?\d+(?:[.,]\d+)?(?:\s*[–-]\s*-?\d+(?:[.,]\d+)?)?)\s*({_UNIT_ALT})(?!\w)",
+    re.IGNORECASE,
+)
+_STANDALONE_RANGE = re.compile(r"(?:(?<=^)|(?<=[\s(\[:,;]))(-?\d+(?:[.,]\d+)?)\s*[–-]\s*(-?\d+(?:[.,]\d+)?)(?![A-Za-z_])")
+_STANDALONE_NUM = re.compile(r"(?:(?<=^)|(?<=[\s(\[:,;]))(-?\d+(?:[.,]\d+)?)(?![A-Za-z_])")
+_DATE_RE = re.compile(
+    r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})\b"
+    r"|\b(\d{4})[/-](\d{1,2})[/-](\d{1,2})\b"
+    r"|\b(?:ngày\s+)?(\d{1,2})\s+tháng\s+(\d{1,2})(?:\s*,?\s*năm\s+|\s+)(\d{2,4})\b",
+    re.IGNORECASE,
+)
+
+_NEGATION_RE = re.compile(
+    r"\b(?:"
+    r"not|never|cannot|can't|won't|wouldn't|shouldn't|must\s+not|do\s+not|don't|"
+    r"does\s+not|doesn't|did\s+not|didn't|is\s+not|isn't|are\s+not|aren't|"
+    r"prohibited|forbidden|exempt|no\s+longer|"
+    r"no\s+(?:deduction|penalty|limit|requirement|fee|charge|evidence|change|retry|retries)|"
+    r"không\s+(?:được|bị|phải|cần|có|thể|còn|áp\s+dụng|hỗ\s+trợ|cho\s+phép|thu|tính|trừ|đạt|hợp\s+lệ)|"
+    r"chưa|chẳng|nghiêm\s+cấm|cấm|miễn|vô\s+hiệu"
+    r")\b",
+    re.IGNORECASE,
+)
+_ADDITIVE_NOT_NEG = re.compile(r"\b(?:không\s+chỉ|not\s+only)\b", re.IGNORECASE)
+
+_UPPER_BOUND_RE = re.compile(
+    r"\b(?:tối\s+đa|không\s+quá|nhiều\s+nhất|ít\s+hơn|nhỏ\s+hơn|dưới|at\s+most|no\s+more\s+than|under|below|less\s+than|maximum|max)\b|<=|<",
+    re.IGNORECASE,
+)
+_LOWER_BOUND_RE = re.compile(
+    r"\b(?:tối\s+thiểu|ít\s+nhất|lớn\s+hơn|nhiều\s+hơn|trên|vượt\s+quá|at\s+least|no\s+less\s+than|more\s+than|above|over|greater\s+than|minimum|min)\b|>=|>",
+    re.IGNORECASE,
+)
+_BEFORE_RE = re.compile(r"\b(?:trước|before|prior\s+to)\b", re.IGNORECASE)
+_AFTER_RE = re.compile(r"\b(?:sau|after)\b", re.IGNORECASE)
+_MANDATORY_RE = re.compile(r"\b(?:bắt\s+buộc|mandatory|required|must)\b", re.IGNORECASE)
+_OPTIONAL_RE = re.compile(r"\b(?:tùy\s+chọn|không\s+bắt\s+buộc|optional)\b", re.IGNORECASE)
+
+_CONDITION_GATE_RE = re.compile(
+    r"\b(?:chỉ\s+khi|trừ\s+khi|với\s+điều\s+kiện|nếu\s+không|không\s+báo\s+trước|"
+    r"only\s+if|unless|except|provided\s+that|without\s+prior)\b",
+    re.IGNORECASE,
+)
+_ANY_CONDITION_RE = re.compile(
+    r"\b(?:chỉ\s+khi|trừ\s+khi|nếu|khi|với\s+điều\s+kiện|không\s+báo\s+trước|"
+    r"only|if|unless|except|without|when|provided|subject\s+to)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class ClaimSupportResult:
+    """Deterministic result of checking whether evidence_text supports claim_text."""
+    supported: bool
+    reason_code: Optional[str] = None
+    reason_detail: Optional[str] = None
+
+
+def _strip_for_claim_support(text: str) -> str:
+    cleaned = _STRIP_CITATION_BRACKETS.sub(" ", text or "")
+    cleaned = _LIST_PREFIX.sub(" ", cleaned)
+    cleaned = re.sub(r"[`*_]", " ", cleaned)
+    # Remove code identifiers like R1..R9, DELIV-01, T-01, v1, v2 before number checks
+    cleaned = re.sub(r"\b(?:R|REQ-?|DELIV-?|T-|v)\d+\b", " ", cleaned, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _canonical_num(raw: str) -> str:
+    val = raw.strip().replace(",", ".")
+    try:
+        f = float(val)
+        if f.is_integer():
+            return str(int(f))
+        return f"{f:g}"
+    except ValueError:
+        return val
+
+
+def _extract_dates(text: str) -> set[Tuple[str, str, str]]:
+    out: set[Tuple[str, str, str]] = set()
+    for m in _DATE_RE.finditer(text):
+        if m.group(1):
+            d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if y < 100:
+                y += 2000
+            out.add((str(y), str(mo), str(d)))
+        elif m.group(4):
+            y, mo, d = int(m.group(4)), int(m.group(5)), int(m.group(6))
+            out.add((str(y), str(mo), str(d)))
+        elif m.group(7):
+            d, mo, y = int(m.group(7)), int(m.group(8)), int(m.group(9))
+            if y < 100:
+                y += 2000
+            out.add((str(y), str(mo), str(d)))
+    return out
+
+
+def _extract_nums_and_units(text: str) -> Tuple[set[str], Dict[str, set[str]]]:
+    nums: set[str] = set()
+    num_units: Dict[str, set[str]] = {}
+    for m in _NUM_WITH_UNIT.finditer(text):
+        raw_num = m.group(1)
+        unit = _UNIT_ALIASES.get(m.group(2).lower(), m.group(2).lower())
+        parts = re.split(r"\s*[–-]\s*", raw_num)
+        for p in parts:
+            cn = _canonical_num(p)
+            nums.add(cn)
+            num_units.setdefault(cn, set()).add(unit)
+        if len(parts) == 2:
+            rng = f"{_canonical_num(parts[0])}-{_canonical_num(parts[1])}"
+            nums.add(rng)
+            num_units.setdefault(rng, set()).add(unit)
+
+    for m in _STANDALONE_RANGE.finditer(text):
+        p0, p1 = _canonical_num(m.group(1)), _canonical_num(m.group(2))
+        nums.add(p0)
+        nums.add(p1)
+        nums.add(f"{p0}-{p1}")
+
+    for m in _STANDALONE_NUM.finditer(text):
+        cn = _canonical_num(m.group(1))
+        nums.add(cn)
+
+    return nums, num_units
+
+
+def _count_predicate_negations(text: str) -> int:
+    scrubbed = _ADDITIVE_NOT_NEG.sub(" ", text)
+    scrubbed = re.sub(r"\b(?:không\s+báo\s+trước|without\s+prior\s+approval)\b", " ", scrubbed, flags=re.IGNORECASE)
+    return len(_NEGATION_RE.findall(scrubbed))
+
+
+def verify_claim_support(claim_text: str, evidence_text: str) -> ClaimSupportResult:
+    """
+    R2 Deterministic Capability (Pure Python Stdlib):
+    Verifies whether `evidence_text` logically and factually supports `claim_text`,
+    catching numeric distortions, unit mismatches, polarity inversions, and dropped/flipped conditions
+    even when `evidence_quote` itself exists verbatim in the source document.
+    """
+    claim_clean = _strip_for_claim_support(claim_text)
+    ev_clean = _strip_for_claim_support(evidence_text)
+
+    if not claim_clean or not ev_clean:
+        return ClaimSupportResult(False, "CLAIM_UNSUPPORTED_BY_QUOTE", "Empty claim or evidence text.")
+
+    # 1. Date consistency check
+    claim_dates = _extract_dates(claim_clean)
+    ev_dates = _extract_dates(ev_clean)
+    if claim_dates and not claim_dates.issubset(ev_dates):
+        return ClaimSupportResult(False, "CLAIM_NUMERIC_MISMATCH", "Claim cites a date absent from the cited evidence.")
+
+    # 2. Numeric & Unit consistency check
+    # Ignore individual components of dates when checking standalone numbers
+    claim_no_dates = _DATE_RE.sub(" ", claim_clean)
+    ev_no_dates = _DATE_RE.sub(" ", ev_clean)
+    c_nums, c_units = _extract_nums_and_units(claim_no_dates)
+    e_nums, e_units = _extract_nums_and_units(ev_no_dates)
+
+    # Allow counting enumerated codes in evidence (e.g., "5 tiêu chuẩn" when evidence has R1..R5)
+    enum_codes = set(re.findall(r"\b(?:R|REQ-?|DELIV-?)0?(\d+)\b", evidence_text, re.IGNORECASE))
+    enum_count = str(len(enum_codes)) if len(enum_codes) >= 2 else None
+
+    for num, units in c_units.items():
+        if num not in e_nums:
+            return ClaimSupportResult(
+                False,
+                "CLAIM_NUMERIC_MISMATCH",
+                f"Numeric value '{num}' with unit {sorted(units)} not found in cited evidence.",
+            )
+        ev_u = e_units.get(num, set())
+        if ev_u and not (units & ev_u):
+            return ClaimSupportResult(
+                False,
+                "CLAIM_UNIT_MISMATCH",
+                f"Unit mismatch for '{num}': claim uses {sorted(units)}, evidence uses {sorted(ev_u)}.",
+            )
+
+    for num in c_nums:
+        if num in c_units:
+            continue
+        if num in e_nums:
+            continue
+        if enum_count and num == enum_count:
+            continue
+        return ClaimSupportResult(
+            False,
+            "CLAIM_NUMERIC_MISMATCH",
+            f"Numeric value '{num}' in claim is not present in cited evidence.",
+        )
+
+    # 3. Polarity / Negation inversion check
+    c_neg = _count_predicate_negations(claim_clean)
+    e_neg = _count_predicate_negations(ev_clean)
+    if (c_neg > 0) != (e_neg > 0):
+        return ClaimSupportResult(
+            False,
+            "CLAIM_POLARITY_MISMATCH",
+            "Claim inverts affirmative/negative polarity relative to the cited evidence.",
+        )
+
+    # 4. Condition & comparative direction check
+    c_upper = bool(_UPPER_BOUND_RE.search(claim_clean))
+    c_lower = bool(_LOWER_BOUND_RE.search(claim_clean))
+    e_upper = bool(_UPPER_BOUND_RE.search(ev_clean))
+    e_lower = bool(_LOWER_BOUND_RE.search(ev_clean))
+    if (e_upper and not e_lower and c_lower and not c_upper) or (e_lower and not e_upper and c_upper and not c_lower):
+        return ClaimSupportResult(
+            False,
+            "CLAIM_CONDITION_MISMATCH",
+            "Claim reverses comparison bound (upper vs lower) from the cited evidence.",
+        )
+
+    c_before, c_after = bool(_BEFORE_RE.search(claim_clean)), bool(_AFTER_RE.search(claim_clean))
+    e_before, e_after = bool(_BEFORE_RE.search(ev_clean)), bool(_AFTER_RE.search(ev_clean))
+    if (e_before and not e_after and c_after and not c_before) or (e_after and not e_before and c_before and not c_after):
+        return ClaimSupportResult(
+            False,
+            "CLAIM_CONDITION_MISMATCH",
+            "Claim reverses temporal order (before vs after) from the cited evidence.",
+        )
+
+    c_mand, c_opt = bool(_MANDATORY_RE.search(claim_clean)), bool(_OPTIONAL_RE.search(claim_clean))
+    e_mand, e_opt = bool(_MANDATORY_RE.search(ev_clean)), bool(_OPTIONAL_RE.search(ev_clean))
+    if (e_mand and not e_opt and c_opt) or (e_opt and not e_mand and c_mand and not c_opt):
+        return ClaimSupportResult(
+            False,
+            "CLAIM_CONDITION_MISMATCH",
+            "Claim alters mandatory/optional requirement status.",
+        )
+
+    if _CONDITION_GATE_RE.search(ev_clean) and not _ANY_CONDITION_RE.search(claim_clean):
+        return ClaimSupportResult(
+            False,
+            "CLAIM_CONDITION_MISMATCH",
+            "Claim drops an explicit gating condition or exception from the cited evidence.",
+        )
+
+    return ClaimSupportResult(True, None, None)

@@ -10,7 +10,16 @@ import {
   Trash2,
 } from "lucide-react";
 import { DialogCancel, Modal } from "./components";
+import { apiFor } from "./api";
 import type { Workspace } from "./data";
+import {
+  deleteStudySetApi,
+  extractStudyErrorMessage,
+  generateStudySetApi,
+  listStudySetsApi,
+  mapPublicSetToStudySet,
+  renameStudySetApi,
+} from "./f2-study-api";
 import StudySession from "./StudySession";
 import StudyCreateDialog from "./StudyCreateDialog";
 import { createStudyItems } from "./study-generator";
@@ -107,6 +116,47 @@ export default function Studio({
   useEffect(() => {
     if (launch) setConfig(launch);
   }, [launch]);
+  useEffect(() => {
+    if (!apiFor(workspace.id)) return;
+    let active = true;
+    void listStudySetsApi(workspace.id)
+      .then((res) => {
+        if (!active || !res.sets?.length) return;
+        update((current) => {
+          const existing = current.studySets ?? [];
+          const byBackendId = new Map(
+            res.sets.map((s) => {
+              const prev = existing.find((e) => e.backendSetId === s.set_id);
+              const baseCfg: StudyConfig = prev?.config ?? {
+                kind: s.kind === "flashcards" ? "flashcard" : "quiz",
+                sourceIds: s.source_ids,
+                count: s.item_count || 5,
+                difficulty: "medium",
+                focus: "",
+                language: "auto",
+              };
+              return [s.set_id, mapPublicSetToStudySet(s, baseCfg)] as const;
+            }),
+          );
+          const merged = existing.map((e) =>
+            e.backendSetId && byBackendId.has(e.backendSetId)
+              ? { ...e, ...byBackendId.get(e.backendSetId)! }
+              : e,
+          );
+          const knownIds = new Set(existing.map((e) => e.backendSetId).filter(Boolean));
+          const fresh = res.sets
+            .filter((s) => !knownIds.has(s.set_id))
+            .map((s) => byBackendId.get(s.set_id)!);
+          return { ...current, studySets: [...fresh, ...merged] };
+        });
+      })
+      .catch(() => {
+        /* Server study history remains optional if backend is unreachable. */
+      });
+    return () => {
+      active = false;
+    };
+  }, [workspace.id]);
   const changeSet = (id: string, change: (set: StudySet) => StudySet) =>
     update((current) => ({
       ...current,
@@ -140,9 +190,10 @@ export default function Studio({
       (sources.length === 1
         ? sources[0]?.name.replace(/\.[^.]+$/, "")
         : "Selected documents");
+    const desiredTitle = retry?.title ?? `${tools[settings.kind].label} · ${base}`;
     const set: StudySet = {
       id: retry?.id ?? crypto.randomUUID(),
-      title: retry?.title ?? `${tools[settings.kind].label} · ${base}`,
+      title: desiredTitle,
       createdAt: retry?.createdAt ?? new Date().toISOString(),
       status: "generating",
       config: settings,
@@ -152,21 +203,42 @@ export default function Studio({
     else addSet(set);
     closeConfig();
     try {
+      if (apiFor(workspace.id)) {
+        const res = await generateStudySetApi(workspace.id, settings, desiredTitle);
+        if (!res.study_set) {
+          const detailMsg = [
+            res.message,
+            ...(res.source_issues ?? []).map((i) => i.message),
+            ...(res.generation_issues ?? []).map((i) => i.message),
+          ]
+            .filter(Boolean)
+            .join(" ");
+          changeSet(set.id, (current) => ({
+            ...current,
+            status: "error",
+            error: detailMsg || "Insufficient usable content to create a study set.",
+          }));
+          return;
+        }
+        const mapped = mapPublicSetToStudySet(res.study_set, settings);
+        changeSet(set.id, () => mapped);
+        onSelect(mapped.id);
+        return;
+      }
       const items = await createStudyItems(workspace, settings);
       changeSet(set.id, (current) => ({
         ...current,
         items,
         status: "ready",
         engine: "extractive",
+        offlineExtractive: true,
       }));
     } catch (error) {
+      const { message } = extractStudyErrorMessage(error);
       changeSet(set.id, (current) => ({
         ...current,
         status: "error",
-        error:
-          error instanceof Error
-            ? error.message
-            : "Could not create the study set.",
+        error: message || "Could not create the study set.",
       }));
     }
   };
@@ -201,6 +273,7 @@ export default function Studio({
           <StudySession
             key={selected.id}
             set={selected}
+            workspaceId={apiFor(workspace.id) ? workspace.id : undefined}
             expanded={expanded}
             onExpand={onExpand}
             onBack={() => onSelect(null)}
@@ -321,8 +394,18 @@ export default function Studio({
                                   {set.engine === "sample"
                                     ? " · Sample set"
                                     : ""}
-                                  {set.engine === "extractive" &&
-                                  set.items.length < set.config.count
+                                  {set.offlineExtractive
+                                    ? " · Offline extractive"
+                                    : ""}
+                                  {set.isVerified === true
+                                    ? " · Verified"
+                                    : set.isVerified === false
+                                      ? " · Needs review"
+                                      : ""}
+                                  {set.stale ? " · Source updated" : ""}
+                                  {set.items.length < set.config.count &&
+                                  set.engine !== "sample" &&
+                                  set.engine !== "review"
                                     ? ` · Created ${set.items.length}/${set.config.count}`
                                     : ""}
                                 </span>
@@ -538,18 +621,34 @@ export default function Studio({
             onSubmit={(event) => {
               event.preventDefault();
               if (dialog.type === "rename" && !title.trim()) return;
-              if (dialog.type === "rename")
-                changeSet(dialog.set.id, (set) => ({
+              const nextTitle = title.trim();
+              const target = dialog.set;
+              if (dialog.type === "rename") {
+                changeSet(target.id, (set) => ({
                   ...set,
-                  title: title.trim(),
+                  title: nextTitle,
                 }));
-              else
+                if (apiFor(workspace.id) && target.backendSetId) {
+                  void renameStudySetApi(
+                    workspace.id,
+                    target.backendSetId,
+                    nextTitle,
+                  ).catch(() => {});
+                }
+              } else {
                 update((current) => ({
                   ...current,
                   studySets: current.studySets?.filter(
-                    (set) => set.id !== dialog.set.id,
+                    (set) => set.id !== target.id,
                   ),
                 }));
+                if (apiFor(workspace.id) && target.backendSetId) {
+                  void deleteStudySetApi(
+                    workspace.id,
+                    target.backendSetId,
+                  ).catch(() => {});
+                }
+              }
               setDialog(null);
             }}
           >
