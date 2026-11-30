@@ -50,7 +50,19 @@ const server = createServer(async (req, res) => {
       res.end(JSON.stringify(serverDocuments));
       return;
     }
-    if (req.url.startsWith("/api/email/approve/")) {
+    if (req.url === "/api/email/draft") {
+      res.end(JSON.stringify({ id: emailOutcome === "uncertain" ? "draft_002" : "draft_001", revision: 1 }));
+      return;
+    }
+    if (req.url.startsWith("/api/email/") && req.url.endsWith("/status")) {
+      res.end(JSON.stringify({ revision: 1, state: "DRAFT", current_mode: "local_mock" }));
+      return;
+    }
+    if (req.url.startsWith("/api/email/") && req.url.endsWith("/approve")) {
+      res.end(JSON.stringify({ revision: 2, payload_hash: "c".repeat(64) }));
+      return;
+    }
+    if (req.url.startsWith("/api/email/") && req.url.includes("/send?reviewed_digest=")) {
       if (emailOutcome === "uncertain") {
         res.destroy();
         return;
@@ -385,7 +397,7 @@ try {
   await input('[aria-label="Email subject"]', "Subject for schema test");
   await input('[aria-label="Email body"]', "Check this version carefully.");
   if (live) {
-    await textClick("Request a new server draft");
+    await textClick("Save draft to server");
     await sleep(200);
   }
   await textClick("Review exact version");
@@ -432,11 +444,11 @@ try {
   await screenshot("email-desktop");
   if (live) {
     await click('.email-attachments input[type="checkbox"]');
-    await textClick("Request a new server draft");
+    await textClick("Save draft to server");
     await sleep(200);
     await textClick("Review exact version");
     await textClick("Confirm review");
-    await textClick("Approve & send");
+    await textClick("Send approved email");
     await sleep(200);
     await check(
       "Mock dispatch is clearly distinguished from real delivery and blocks duplicates",
@@ -460,11 +472,11 @@ try {
       localStorage.setItem("workspaceai-v2", JSON.stringify(w));
     });
     await go("email");
-    await textClick("Request a new server draft");
+    await textClick("Save draft to server");
     await sleep(200);
     await textClick("Review exact version");
     await textClick("Confirm review");
-    await textClick("Approve & send");
+    await textClick("Send approved email");
     await sleep(250);
     await check(
       "Unknown send outcome locks the existing draft instead of fabricating SENT",

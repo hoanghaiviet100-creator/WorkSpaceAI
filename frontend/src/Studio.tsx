@@ -41,12 +41,8 @@ import { visibleStudioResults, type StudioResult } from "./notebook-model";
 
 function emailStatus(result: StudioResult) {
   if (result.status === "generating") return "Drafting…";
-  if (result.delivery === "sending") return "Sending…";
-  if (result.delivery === "sent")
-    return result.dispatchMode === "local_mock" ? "Sent · Simulation" : "Sent";
-  if (result.delivery === "unknown") return "Delivery unconfirmed";
-  if (result.status === "error" || result.delivery === "failed")
-    return "Failed";
+  if (result.draft?.currentState === "SENT") return "Submitted";
+  if (result.status === "error") return "Failed";
   return "Draft";
 }
 

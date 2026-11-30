@@ -17,8 +17,7 @@ import unittest
 from datetime import date
 from typing import List
 
-from fastapi.testclient import TestClient
-from backend.main import app
+from tests.fixture_app import feature_client
 from backend.core.config import settings
 from backend.core.schemas import DocumentSelectRequest, UserRequest
 from backend.repositories.workspace_repository import WorkspaceRepository, workspace_repository
@@ -34,7 +33,7 @@ class TestFeature1GroundedQA(unittest.TestCase):
     def setUp(self):
         settings.llm_provider = "mock"
         workspace_repository.seed_demo_workspace()
-        self.client = TestClient(app)
+        self.client = feature_client()
 
     def test_01_pure_stdlib_isolation(self):
         """Assures backend.algorithms.citation_verifier uses ONLY standard library."""

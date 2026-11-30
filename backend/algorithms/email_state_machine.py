@@ -23,7 +23,7 @@ State Machine Model:
 
 Security Guarantees:
     1. Cryptographic Tamper-Proofing (SHA-256):
-       Canonical digest over tuple (recipients, subject, body). Any content alteration
+       Canonical digest over recipients, subject, body, attachment manifest and delivery mode. Any content alteration
        after approval revokes the APPROVED status and aborts transmission.
     2. Duplicate-Send Prevention:
        Drafts in SENT state cannot be re-sent under any circumstances.
@@ -33,6 +33,7 @@ Security Guarantees:
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from typing import Any, List, Optional, Sequence, Tuple, Union
 
@@ -45,7 +46,7 @@ SENT = "SENT"
 FAILED = "FAILED"
 DELIVERY_UNKNOWN = "DELIVERY_UNKNOWN"
 
-ALL_FSM_STATES = (DRAFT, APPROVED, SENT, FAILED, DELIVERY_UNKNOWN)
+ALL_FSM_STATES = (DRAFT, APPROVED, "SENDING", SENT, FAILED, DELIVERY_UNKNOWN)
 
 
 # ---------------------------------------------------------------------------
@@ -113,46 +114,19 @@ def compute_draft_hash(
     recipients: Any,
     subject: str = "",
     body: str = "",
-    attachments: Optional[Sequence[str]] = None,
+    attachments: Optional[Sequence[Any]] = None,
+    dispatch_mode: Optional[str] = None,
 ) -> str:
-    """
-    Computes a deterministic SHA-256 cryptographic digest over the canonical draft payload.
-
-    Canonical tuple: (recipients, subject, body).
-    Recipient order is normalized (sorted) and leading/trailing whitespace is stripped
-    so formatting noise does not produce spurious hash mismatches.
-
-    Args:
-        recipients: Recipient email address(es) as string, list, or a draft object.
-        subject: Email subject string.
-        body: Email body text.
-        attachments: Optional list of attachment identifiers (for backward compatibility).
-
-    Returns:
-        str: 64-character lowercase hexadecimal SHA-256 digest string.
-    """
-    # Support passing a draft object as the first parameter
-    if hasattr(recipients, "recipients") or hasattr(recipients, "recipient_email"):
-        target_obj = recipients
-        raw_recipients = getattr(target_obj, "recipients", None) or getattr(target_obj, "recipient_email", "")
-        subject = getattr(target_obj, "subject", "") or ""
-        body = getattr(target_obj, "body", "") or ""
-        norm_recipients = _normalize_recipients(raw_recipients)
-    elif isinstance(recipients, dict) and ("recipients" in recipients or "recipient_email" in recipients):
-        raw_recipients = recipients.get("recipients") or recipients.get("recipient_email", "")
-        subject = recipients.get("subject", "") or ""
-        body = recipients.get("body", "") or ""
-        norm_recipients = _normalize_recipients(raw_recipients)
-    else:
-        norm_recipients = _normalize_recipients(recipients)
-
-    # Canonical string representation
-    canonical = f"{norm_recipients}|{subject.strip()}|{body.strip()}"
-    if attachments:
-        # Backward compatibility if non-empty attachment IDs are passed
-        sorted_atts = ",".join(sorted(str(a).strip() for a in attachments if a))
-        canonical += f"|{sorted_atts}"
-
+    """Hash the exact message text and ordered attachment manifest without delimiter ambiguity."""
+    if isinstance(recipients, dict) or hasattr(recipients, "subject"):
+        fields = recipients if isinstance(recipients, dict) else vars(recipients)
+        recipients = fields.get("recipients") or fields.get("recipient_email", "")
+        subject, body = fields["subject"], fields["body"]
+        dispatch_mode = fields.get("dispatch_mode", dispatch_mode)
+        attachments = fields.get("attachment_snapshot") or fields.get("attachments") or fields.get("attachment_ids")
+    attachments = [vars(a) if hasattr(a, "__dict__") else a for a in attachments or []]
+    payload = [_normalize_recipients(recipients), subject, body, attachments, dispatch_mode]
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -163,7 +137,9 @@ def approve_snapshot(
     recipients: Any,
     subject: str,
     body: str,
-    user_confirmed: bool = True,
+    user_confirmed: bool = False,
+    attachments: Optional[Sequence[Any]] = None,
+    dispatch_mode: Optional[str] = None,
 ) -> Tuple[str, str]:
     """
     Feature 3 / UC-08: Review and Approve Email Snapshot.
@@ -191,6 +167,8 @@ def approve_snapshot(
     if not subject or not subject.strip():
         raise ValueError("Email subject cannot be empty.")
 
+    if "\r" in subject or "\n" in subject:
+        raise ValueError("Email subject must be a single line.")
     norm_recipients = _normalize_recipients(recipients)
     if not norm_recipients:
         raise ValueError("Email recipients cannot be empty.")
@@ -200,7 +178,7 @@ def approve_snapshot(
         if not validate_rfc5322_email(r):
             raise ValueError(f"Invalid RFC-5322 recipient email address: '{r}'")
 
-    digest = compute_draft_hash(recipients, subject, body)
+    digest = compute_draft_hash(recipients, subject, body, attachments, dispatch_mode)
     return APPROVED, digest
 
 
@@ -210,6 +188,8 @@ def verify_and_lock_for_send(
     recipients: Any,
     subject: str,
     body: str,
+    attachments: Optional[Sequence[Any]] = None,
+    dispatch_mode: Optional[str] = None,
 ) -> bool:
     """
     Feature 3 / UC-09: Pre-Dispatch Verification Gate.
@@ -250,7 +230,7 @@ def verify_and_lock_for_send(
         raise SecurityError("Draft has not been locked with a valid SHA-256 approval digest.")
 
     # Invariant: Tamper-proof payload verification
-    actual_digest = compute_draft_hash(recipients, subject, body)
+    actual_digest = compute_draft_hash(recipients, subject, body, attachments, dispatch_mode)
     if actual_digest != expected_digest:
         raise SecurityError(
             f"Payload integrity hash mismatch! Expected '{expected_digest}', computed '{actual_digest}'. "
@@ -310,7 +290,7 @@ def approve_and_verify_email_send(
     approved_subject: str,
     approved_body: str,
     approved_attachments: Optional[List[str]] = None,
-    user_confirmed: bool = True,
+    user_confirmed: bool = False,
 ) -> Any:
     """
     Legacy helper: Verifies approval and SHA-256 integrity for previous pipeline version.

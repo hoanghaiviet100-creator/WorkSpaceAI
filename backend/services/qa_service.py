@@ -899,7 +899,20 @@ class QAService:
                 else min_score
             )
 
-        if not retrieved or retrieved[0].score < effective_min_score:
+        scoped_section_match = re.search(
+            r"\b(?:chương|phần|mục|chapter|section|part)\s+\d+(?:\.\d+)*\b",
+            q_lower,
+        )
+        exact_section_hit = (
+            tau_rel is None
+            and score_floor == 0.0
+            and scoped_section_match is not None
+            and bool(retrieved)
+            and scoped_section_match.group(0) in retrieved[0].text.lower()
+            and retrieved[0].score >= 0.10
+        )
+
+        if not retrieved or (retrieved[0].score < effective_min_score and not exact_section_hit):
             return {
                 "route": RouteType.QA_FLOW,
                 "status": "ABSTAINED_INSUFFICIENT_EVIDENCE",

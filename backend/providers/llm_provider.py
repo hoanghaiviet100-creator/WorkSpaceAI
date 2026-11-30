@@ -27,6 +27,13 @@ class LLMProviderError(RuntimeError):
         self.message = message
 
 
+class EmailDraftUnavailable(LLMProviderError):
+    """Raised when the selected model could not produce a usable email draft."""
+
+    def __init__(self, message: str, code: str = "PROVIDER_UNAVAILABLE") -> None:
+        super().__init__(code, message)
+
+
 @dataclass
 class GroundedQABundle:
     """Structured QA output preserving both the synthesized answer and per-claim citations."""
@@ -720,14 +727,32 @@ class LLMProvider:
 
         prompt = build_email_prompt(query, chunks, recipient_email)
 
+        _STATIC_MARKERS = [
+            "Em đại diện nhóm thực hiện đồ án môn học CSC10014",
+            "Nhóm sinh viên thực hiện đồ án CSC10014",
+            "Dựa trên các thông tin đã được tổng hợp trong hồ sơ đồ án",
+            "Chi tiết nội dung yêu cầu:\n",
+        ]
+
+        def _is_static_template(body: str) -> bool:
+            return any(m in body for m in _STATIC_MARKERS)
+
         def _parse_subject_body(text: str) -> Optional[Tuple[str, str]]:
+            """Validate the structured draft, with support for JSON and SUBJECT/BODY text."""
             if not text:
+                return None
+            draft = _safe_parse_json(text)
+            if draft is not None:
+                subject, body = draft.get("subject"), draft.get("body")
+                if isinstance(subject, str) and isinstance(body, str):
+                    if subject.strip() and body.strip() and not _is_static_template(body):
+                        return subject.strip(), body.strip()
                 return None
             if "SUBJECT:" in text and "BODY:" in text:
                 parts = text.split("BODY:", 1)
                 subj = parts[0].replace("SUBJECT:", "").strip()
                 body = parts[1].strip()
-                if subj and body:
+                if subj and body and not _is_static_template(body):
                     return subj, body
             if "Subject:" in text and "Body:" in text:
                 subj_match = re.search(r"Subject:\s*(.*)", text, re.IGNORECASE)
@@ -735,17 +760,38 @@ class LLMProvider:
                 if subj_match and body_match:
                     subj = subj_match.group(1).strip()
                     body = body_match.group(1).strip()
-                    if subj and body:
+                    if subj and body and not _is_static_template(body):
                         return subj, body
             return None
 
-        resp_text = self._call_selected_provider(prompt, enforce_json=False)
-        parsed = _parse_subject_body(resp_text)
+        if mode == "ollama":
+            raw = self.call_ollama(prompt, enforce_json=True)
+            if not raw:
+                raise EmailDraftUnavailable(
+                    "Không kết nối được tới Ollama cục bộ. Vui lòng khởi động Ollama hoặc chủ động chuyển provider.",
+                    code="PROVIDER_UNAVAILABLE",
+                )
+        elif mode == "gemini":
+            if not self.is_gemini_configured():
+                raise EmailDraftUnavailable(
+                    "Chưa cấu hình GEMINI_API_KEY trên máy chủ.",
+                    code="PROVIDER_NOT_CONFIGURED",
+                )
+            raw = self.call_gemini(prompt, enforce_json=True)
+            if not raw:
+                raise EmailDraftUnavailable(
+                    "Không kết nối được tới dịch vụ Gemini.",
+                    code="PROVIDER_UNAVAILABLE",
+                )
+        else:
+            raw = None
+
+        parsed = _parse_subject_body(raw or "")
         if parsed:
             return parsed
-        raise LLMProviderError(
-            "PROVIDER_INVALID_RESPONSE",
-            "Model không trả về định dạng SUBJECT/BODY hợp lệ cho bản nháp email.",
+        raise EmailDraftUnavailable(
+            "The selected model could not draft this email. Check the model and retry, or compose it manually.",
+            code="PROVIDER_INVALID_RESPONSE",
         )
 
 

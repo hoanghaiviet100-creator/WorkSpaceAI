@@ -14,6 +14,7 @@ services:
         required: false
     environment:
       - PYTHONUNBUFFERED=1
+      - SQLITE_DB_PATH=/var/lib/workspaceai/workspace_ai.db
       - LLM_PROVIDER=${LLM_PROVIDER:-ollama}
       # Inside Docker network, use the internal service hostname "ollama".
       # If you wish to connect to Ollama running on your host machine instead,
@@ -32,13 +33,14 @@ services:
       - GEMINI_MODEL=${GEMINI_MODEL:-gemini-2.5-flash}
       - RETRIEVAL_MIN_SCORE=${RETRIEVAL_MIN_SCORE:-0.35}
       - CITATION_VERIFY_THRESHOLD=${CITATION_VERIFY_THRESHOLD:-0.75}
-      - EMAIL_DISPATCH_MODE=${EMAIL_DISPATCH_MODE:-gmail_real}
+      - EMAIL_DISPATCH_MODE=${EMAIL_DISPATCH_MODE:-local_mock}
       - GMAIL_SENDER_EMAIL=${GMAIL_SENDER_EMAIL:-}
       - GMAIL_APP_PASSWORD=${GMAIL_APP_PASSWORD:-}
       - SMTP_HOST=${SMTP_HOST:-smtp.gmail.com}
       - SMTP_PORT=${SMTP_PORT:-587}
     volumes:
       - fastembed_cache:/var/cache/fastembed
+      - workspace_data:/var/lib/workspaceai
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -107,6 +109,7 @@ services:
       - workspaceai-net
 
 volumes:
+  workspace_data:
   ollama_models:
     name: workspaceai_ollama_models
   fastembed_cache:

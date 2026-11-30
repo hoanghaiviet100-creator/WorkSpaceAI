@@ -1,17 +1,18 @@
-"""F2 Study API Router (Q02 -> Q06): Source Prep, Generation, Validation & Practice."""
+"""F2 Study API Router (Q02 -> Q06): Auth-Scoped, Workspace-Isolated & SQLite-Persisted."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import json
-from threading import RLock
-from typing import Any, Literal, Protocol
+from typing import Any, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from backend.api.identity import User, WorkspaceId
+from backend.api.workspace import ScopedRepository
 from backend.core.config import settings
 from backend.core.f2_practice_schemas import (
     FlashcardBackView,
@@ -32,8 +33,20 @@ from backend.providers.f2_quiz_provider import DeterministicQuizProvider
 from backend.providers.f2_source_content_provider import SourceContentProvider
 from backend.providers.f2_study_provider import OllamaStudyProvider, StudyProviderError
 from backend.providers.llm_provider import llm_provider
-from backend.repositories.f2_practice_repository import InMemoryPracticeRepository
-from backend.repositories.workspace_repository import WorkspaceRepository, workspace_repository
+from backend.repositories.account_repository import workspace_directory
+from backend.repositories.f2_practice_repository import (
+    FlashcardPracticeSession,
+    InMemoryPracticeRepository,
+    QuizPracticeSession,
+)
+from backend.repositories.study_repository import (
+    InMemoryStudyRepository,
+    SQLiteStudyRepository,
+    StudySessionData,
+    StudySetData,
+    StudyStoreProtocol,
+)
+from backend.repositories.workspace_repository import WorkspaceRepository
 from backend.services.f2_flashcard_service import (
     F2FlashcardService,
     FlashcardGenerationError,
@@ -57,6 +70,11 @@ from backend.services.f2_study_validation_service import (
     F2StudyValidationService,
     StudyValidationResult,
 )
+
+# Re-export for clean test imports & backward compatibility
+InMemoryStudyStore = InMemoryStudyRepository
+DraftPracticeSessionState = StudySessionData
+StudySetRecord = StudySetData
 
 router = APIRouter(prefix="/api/study", tags=["study"])
 
@@ -84,7 +102,7 @@ def _snapshot_digest(repo: WorkspaceRepository, doc_ids: tuple[str, ...]) -> str
 
 
 # ---------------------------------------------------------------------------
-# Injectable Context & Persistence Hooks (for Auth / SQLite Integration)
+# Authenticated Workspace & SQLite Context Dependencies
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -101,160 +119,26 @@ class StudyRuntimeContext:
         return PracticeAccessContext(self.learner_id, self.to_source_context())
 
 
-class StudyPersistenceAdapter(Protocol):
-    """Optional persistence hook mounted on `app.state.study_persistence` by Codex SQLite layer."""
-
-    def save_study_set(self, record: dict[str, Any]) -> None: ...
-    def delete_study_set(self, workspace_id: str, set_id: str) -> None: ...
-    def save_practice_session(self, session_record: dict[str, Any]) -> None: ...
-
-
-@dataclass
-class DraftPracticeSessionState:
-    session_id: str
-    set_id: str
-    workspace_id: str
-    learner_id: str
-    kind: Literal["quiz", "flashcards"]
-    practice_mode: Literal["verified_practice", "verified_subset", "unverified_draft"]
-    is_verified: bool
-    resource: QuizSet | FlashcardDeck
-    resource_digest: str
-    source_snapshot_digest: str
-    current_index: int = 0
-    revealed: bool = False
-    submission: QuizSubmission | None = None
-    last_result: dict[str, Any] | None = None
-    created_at: str = field(default_factory=_now_iso)
-    updated_at: str = field(default_factory=_now_iso)
-
-
-@dataclass
-class StudySetRecord:
-    set_id: str
-    workspace_id: str
-    learner_id: str
-    title: str
-    kind: Literal["quiz", "flashcards"]
-    status: Literal["READY", "PARTIAL", "REVIEW_REQUIRED", "ERROR"]
-    engine: str
-    offline_extractive: bool
-    config: dict[str, Any]
-    source_ids: tuple[str, ...]
-    source_snapshot_digest: str
-    resource: QuizSet | FlashcardDeck
-    validation: StudyValidationResult
-    generation_issues: tuple[dict[str, Any], ...] = ()
-    source_issues: tuple[dict[str, Any], ...] = ()
-    mastered_ids: set[str] = field(default_factory=set)
-    last_score_percent: float | None = None
-    last_result: dict[str, Any] | None = None
-    active_session_id: str | None = None
-    created_at: str = field(default_factory=_now_iso)
-    updated_at: str = field(default_factory=_now_iso)
-
-
-class InMemoryStudyStore:
-    """Thread-safe workspace-scoped store for study sets & practice sessions."""
-
-    def __init__(self) -> None:
-        self._lock = RLock()
-        self.sets: dict[str, StudySetRecord] = {}
-        self.practice_repo = InMemoryPracticeRepository()
-        self.sessions: dict[str, DraftPracticeSessionState] = {}
-
-    def save_set(self, record: StudySetRecord) -> None:
-        with self._lock:
-            self.sets[record.set_id] = record
-
-    def get_set(self, set_id: str, workspace_id: str) -> StudySetRecord | None:
-        with self._lock:
-            rec = self.sets.get(set_id)
-            if rec is None or rec.workspace_id != workspace_id:
-                return None
-            return rec
-
-    def list_sets(self, workspace_id: str) -> list[StudySetRecord]:
-        with self._lock:
-            rows = [r for r in self.sets.values() if r.workspace_id == workspace_id]
-            return sorted(rows, key=lambda r: r.updated_at, reverse=True)
-
-    def delete_set(self, set_id: str, workspace_id: str) -> bool:
-        with self._lock:
-            rec = self.sets.get(set_id)
-            if rec is None or rec.workspace_id != workspace_id:
-                return False
-            del self.sets[set_id]
-            stale_sessions = [
-                sid
-                for sid, st in self.sessions.items()
-                if st.set_id == set_id and st.workspace_id == workspace_id
-            ]
-            for sid in stale_sessions:
-                del self.sessions[sid]
-            return True
-
-    def save_session(self, state: DraftPracticeSessionState) -> None:
-        with self._lock:
-            self.sessions[state.session_id] = state
-
-    def get_session(self, session_id: str, workspace_id: str, learner_id: str) -> DraftPracticeSessionState | None:
-        with self._lock:
-            st = self.sessions.get(session_id)
-            if st is None or st.workspace_id != workspace_id or st.learner_id != learner_id:
-                return None
-            return st
-
-
-_default_study_store = InMemoryStudyStore()
-
-
-def get_study_store(request: Request) -> InMemoryStudyStore:
-    store = getattr(request.app.state, "study_store", None)
-    if isinstance(store, InMemoryStudyStore):
-        return store
-    return _default_study_store
-
-
-def _persist_set_if_configured(request: Request, record: StudySetRecord) -> None:
-    adapter = getattr(request.app.state, "study_persistence", None)
-    if adapter is not None and callable(getattr(adapter, "save_study_set", None)):
-        adapter.save_study_set(
-            {
-                "set_id": record.set_id,
-                "workspace_id": record.workspace_id,
-                "learner_id": record.learner_id,
-                "title": record.title,
-                "kind": record.kind,
-                "status": record.status,
-                "engine": record.engine,
-                "config_json": json.dumps(record.config, ensure_ascii=False),
-                "source_snapshot_digest": record.source_snapshot_digest,
-                "resource_digest": record.validation.resource_digest,
-                "created_at": record.created_at,
-                "updated_at": record.updated_at,
-            }
-        )
-
-
 def resolve_study_context(
-    request: Request,
-    x_workspace_id: str | None = Header(default=None),
-    x_learner_id: str | None = Header(default=None),
+    user: User,
+    workspace: WorkspaceId,
+    repository: ScopedRepository,
 ) -> StudyRuntimeContext:
     """
-    Resolves workspace, learner identity, and document repository.
-    Codex Auth/Workspace middleware can override this dependency when integrating SQLite/auth.
+    Production dependency resolver backed by Codex `User`, `WorkspaceId`, and `ScopedRepository`.
+    Tests that do not run account registration may override `resolve_study_context` + `get_study_store`.
     """
-    ws_id = (x_workspace_id or "default-workspace").strip() or "default-workspace"
-    lr_id = (x_learner_id or "default-learner").strip() or "default-learner"
-    repo = getattr(request.app.state, "workspace_repository", workspace_repository)
     return StudyRuntimeContext(
-        workspace_id=ws_id,
-        learner_id=lr_id,
-        allowed_doc_ids=frozenset(repo.documents.keys()),
-        repository=repo,
+        workspace_id=workspace,
+        learner_id=str(user["id"]),
+        allowed_doc_ids=frozenset(repository.documents.keys()),
+        repository=repository,
     )
+
+
+def get_study_store(workspace: WorkspaceId) -> StudyStoreProtocol:
+    """Returns durable per-workspace SQLite Study storage at `workspace-data/<uuid>/study.sqlite`."""
+    return SQLiteStudyRepository(workspace_directory(workspace) / "study.sqlite")
 
 
 def default_provider_factory(
@@ -307,6 +191,43 @@ def resolve_study_provider(
     if callable(custom):
         return custom(study_format, style)
     return default_provider_factory(study_format, style)
+
+
+def _hydrated_practice_service(
+    repository: WorkspaceRepository,
+    session_state: StudySessionData | None = None,
+) -> tuple[InMemoryPracticeRepository, F2PracticeService]:
+    """Rehydrates a durable SQLite Q06 session into `F2PracticeService` for stateless/restarted workers."""
+    p_repo = InMemoryPracticeRepository()
+    if session_state is not None and session_state.practice_mode in ("verified_practice", "verified_subset"):
+        if session_state.kind == "quiz":
+            assert isinstance(session_state.resource, QuizSet)
+            p_repo.create(
+                QuizPracticeSession(
+                    session_id=session_state.session_id,
+                    workspace_id=session_state.workspace_id,
+                    learner_id=session_state.learner_id,
+                    quiz=session_state.resource,
+                    resource_digest=session_state.resource_digest,
+                    source_snapshot_digest=session_state.source_snapshot_digest,
+                    submission=session_state.submission,
+                )
+            )
+        else:
+            assert isinstance(session_state.resource, FlashcardDeck)
+            p_repo.create(
+                FlashcardPracticeSession(
+                    session_id=session_state.session_id,
+                    workspace_id=session_state.workspace_id,
+                    learner_id=session_state.learner_id,
+                    deck=session_state.resource,
+                    resource_digest=session_state.resource_digest,
+                    source_snapshot_digest=session_state.source_snapshot_digest,
+                    current_index=session_state.current_index,
+                    revealed=session_state.revealed,
+                )
+            )
+    return p_repo, F2PracticeService(repository, sessions=p_repo)
 
 
 # ---------------------------------------------------------------------------
@@ -372,15 +293,28 @@ def _serialize_source_ref(ref: SourceRef) -> dict[str, Any]:
 
 
 def _study_error_to_http(code: str, message: str) -> HTTPException:
-    if code in ("PROVIDER_UNAVAILABLE", "PROVIDER_TIMEOUT", "PROVIDER_NOT_CONFIGURED", "PROVIDER_AUTH_FAILED", "PROVIDER_MODEL_NOT_FOUND"):
+    if code in (
+        "PROVIDER_UNAVAILABLE",
+        "PROVIDER_TIMEOUT",
+        "PROVIDER_NOT_CONFIGURED",
+        "PROVIDER_AUTH_FAILED",
+        "PROVIDER_MODEL_NOT_FOUND",
+    ):
         status = 503
     elif code == "PROVIDER_RATE_LIMITED":
         status = 429
     elif code in ("SOURCE_CHANGED", "RESOURCE_CHANGED", "ALREADY_SUBMITTED", "RESOURCE_NOT_READY"):
         status = 409
-    elif code in ("SESSION_NOT_FOUND",):
+    elif code in ("SESSION_NOT_FOUND", "SOURCE_NOT_FOUND", "UNSAFE_SOURCE_SCOPE"):
         status = 404
-    elif code in ("INVALID_REQUEST", "INVALID_SUBMISSION", "INVALID_CONTEXT", "NAVIGATION_BOUNDARY", "CARD_MISMATCH", "UNSAFE_SOURCE_SCOPE", "NO_SOURCES_SELECTED"):
+    elif code in (
+        "INVALID_REQUEST",
+        "INVALID_SUBMISSION",
+        "INVALID_CONTEXT",
+        "NAVIGATION_BOUNDARY",
+        "CARD_MISMATCH",
+        "NO_SOURCES_SELECTED",
+    ):
         status = 400
     else:
         status = 422
@@ -388,7 +322,7 @@ def _study_error_to_http(code: str, message: str) -> HTTPException:
 
 
 def _serialize_set_public(
-    record: StudySetRecord,
+    record: StudySetData,
     repo: WorkspaceRepository,
 ) -> dict[str, Any]:
     current_digest = _snapshot_digest(repo, record.source_ids)
@@ -409,7 +343,12 @@ def _serialize_set_public(
                     "options": [{"option_id": o.option_id, "text": o.text} for o in q.options],
                     # NEVER expose correct_option_id, explanation, or evidence_quote before submission!
                     "source_locators": [
-                        {"doc_id": ref.doc_id, "page_number": ref.page_number, "start_line": ref.start_line, "end_line": ref.end_line}
+                        {
+                            "doc_id": ref.doc_id,
+                            "page_number": ref.page_number,
+                            "start_line": ref.start_line,
+                            "end_line": ref.end_line,
+                        }
                         for ref in q.source_refs
                     ],
                     "support_status": vr.support_status if vr else "REVIEW_REQUIRED",
@@ -429,7 +368,12 @@ def _serialize_set_public(
                     # NEVER expose back/evidence_quote before card is flipped in practice!
                     "mastered": c.card_id in record.mastered_ids,
                     "source_locators": [
-                        {"doc_id": ref.doc_id, "page_number": ref.page_number, "start_line": ref.start_line, "end_line": ref.end_line}
+                        {
+                            "doc_id": ref.doc_id,
+                            "page_number": ref.page_number,
+                            "start_line": ref.start_line,
+                            "end_line": ref.end_line,
+                        }
                         for ref in c.source_refs
                     ],
                     "support_status": vr.support_status if vr else "REVIEW_REQUIRED",
@@ -474,7 +418,7 @@ def _serialize_set_public(
 
 
 def _quiz_practice_view_payload(
-    session_state: DraftPracticeSessionState,
+    session_state: StudySessionData,
     questions: tuple[Any, ...],
     requested_count: int,
     status: Literal["IN_PROGRESS", "SUBMITTED"],
@@ -507,9 +451,9 @@ def _quiz_practice_view_payload(
 
 
 def _flashcard_view_payload(
-    session_state: DraftPracticeSessionState,
+    session_state: StudySessionData,
     view: FlashcardFrontView | FlashcardBackView | None,
-    record: StudySetRecord,
+    record: StudySetData,
 ) -> dict[str, Any]:
     if view is not None:
         revealed = isinstance(view, FlashcardBackView)
@@ -546,7 +490,9 @@ def _flashcard_view_payload(
         "revealed": revealed,
         "back": back,
         "source_refs": refs,
-        "support_status": vr.support_status if vr else ("SUPPORTED" if session_state.is_verified else "REVIEW_REQUIRED"),
+        "support_status": vr.support_status
+        if vr
+        else ("SUPPORTED" if session_state.is_verified else "REVIEW_REQUIRED"),
         "mastered_ids": sorted(record.mastered_ids),
     }
 
@@ -567,6 +513,8 @@ def prepare_study_sources(
     )
     if not doc_ids:
         raise _study_error_to_http("NO_SOURCES_SELECTED", "Chưa có tài liệu nào được chọn hoặc sẵn sàng trong workspace.")
+    if any(doc_id not in context.allowed_doc_ids for doc_id in doc_ids):
+        raise _study_error_to_http("SOURCE_NOT_FOUND", "Source not found in this workspace.")
     try:
         selection = StudySourceSelection(
             selected_doc_ids=doc_ids,
@@ -610,8 +558,10 @@ def generate_study_set(
     req: GenerateStudySetRequest,
     request: Request,
     context: StudyRuntimeContext = Depends(resolve_study_context),
-    store: InMemoryStudyStore = Depends(get_study_store),
+    store: StudyStoreProtocol = Depends(get_study_store),
 ) -> dict[str, Any]:
+    if any(doc_id not in context.allowed_doc_ids for doc_id in req.source_ids):
+        raise _study_error_to_http("SOURCE_NOT_FOUND", "Source not found in this workspace.")
     try:
         selection = StudySourceSelection(
             selected_doc_ids=req.source_ids,
@@ -640,10 +590,7 @@ def generate_study_set(
     except (QuizGenerationError, FlashcardGenerationError) as exc:
         raise _study_error_to_http(exc.code, str(exc)) from exc
 
-    issues_list = [
-        {"code": iss.code, "message": iss.message}
-        for iss in generated.issues
-    ]
+    issues_list = [{"code": iss.code, "message": iss.message} for iss in generated.issues]
     source_issues_list = [
         {"code": iss.code, "message": iss.message, "doc_id": iss.doc_id}
         for iss in generated.source_issues
@@ -686,7 +633,7 @@ def generate_study_set(
         if req.kind == "quiz"
         else f"Flashcards ({', '.join(selection.selected_doc_ids[:2])})"
     )
-    record = StudySetRecord(
+    record = StudySetData(
         set_id=set_id,
         workspace_id=context.workspace_id,
         learner_id=context.learner_id,
@@ -712,7 +659,6 @@ def generate_study_set(
         source_issues=tuple(source_issues_list),
     )
     store.save_set(record)
-    _persist_set_if_configured(request, record)
 
     summary_msg = (
         f"Đã tạo {len(receipt.items)}/{req.count} mục theo phần nguồn đủ điều kiện. {receipt.message}"
@@ -734,7 +680,7 @@ def generate_study_set(
 @router.get("/sets")
 def list_study_sets(
     context: StudyRuntimeContext = Depends(resolve_study_context),
-    store: InMemoryStudyStore = Depends(get_study_store),
+    store: StudyStoreProtocol = Depends(get_study_store),
 ) -> dict[str, Any]:
     records = store.list_sets(context.workspace_id)
     return {
@@ -747,7 +693,7 @@ def list_study_sets(
 def get_study_set(
     set_id: str,
     context: StudyRuntimeContext = Depends(resolve_study_context),
-    store: InMemoryStudyStore = Depends(get_study_store),
+    store: StudyStoreProtocol = Depends(get_study_store),
 ) -> dict[str, Any]:
     record = store.get_set(set_id, context.workspace_id)
     if record is None:
@@ -759,9 +705,8 @@ def get_study_set(
 def rename_study_set(
     set_id: str,
     req: RenameStudySetRequest,
-    request: Request,
     context: StudyRuntimeContext = Depends(resolve_study_context),
-    store: InMemoryStudyStore = Depends(get_study_store),
+    store: StudyStoreProtocol = Depends(get_study_store),
 ) -> dict[str, Any]:
     record = store.get_set(set_id, context.workspace_id)
     if record is None:
@@ -769,22 +714,17 @@ def rename_study_set(
     record.title = req.title.strip()
     record.updated_at = _now_iso()
     store.save_set(record)
-    _persist_set_if_configured(request, record)
     return _serialize_set_public(record, context.repository)
 
 
 @router.delete("/sets/{set_id}")
 def delete_study_set(
     set_id: str,
-    request: Request,
     context: StudyRuntimeContext = Depends(resolve_study_context),
-    store: InMemoryStudyStore = Depends(get_study_store),
+    store: StudyStoreProtocol = Depends(get_study_store),
 ) -> dict[str, Any]:
     if not store.delete_set(set_id, context.workspace_id):
         raise HTTPException(status_code=404, detail={"code": "SET_NOT_FOUND", "message": "Không tìm thấy bộ học trong workspace này."})
-    adapter = getattr(request.app.state, "study_persistence", None)
-    if adapter is not None and callable(getattr(adapter, "delete_study_set", None)):
-        adapter.delete_study_set(context.workspace_id, set_id)
     return {"status": "DELETED", "set_id": set_id}
 
 
@@ -793,13 +733,12 @@ def start_study_practice(
     set_id: str,
     req: StartPracticeRequest,
     context: StudyRuntimeContext = Depends(resolve_study_context),
-    store: InMemoryStudyStore = Depends(get_study_store),
+    store: StudyStoreProtocol = Depends(get_study_store),
 ) -> dict[str, Any]:
     record = store.get_set(set_id, context.workspace_id)
     if record is None:
         raise HTTPException(status_code=404, detail={"code": "SET_NOT_FOUND", "message": "Không tìm thấy bộ học trong workspace này."})
 
-    # Verify source digest has not changed since set generation
     current_digest = _snapshot_digest(context.repository, record.source_ids)
     if current_digest != record.source_snapshot_digest:
         raise _study_error_to_http(
@@ -807,14 +746,14 @@ def start_study_practice(
             "Tài liệu nguồn đã thay đổi phiên bản/nội dung hoặc bị xóa. Hãy tạo lại bộ học mới.",
         )
 
-    practice_svc = F2PracticeService(context.repository, sessions=store.practice_repo)
     p_ctx = context.to_practice_context()
 
-    # Resume existing session if requested
+    # Resume existing session from durable store (including across restarts!)
     if req.session_id:
         existing = store.get_session(req.session_id, context.workspace_id, context.learner_id)
         if existing is not None and existing.set_id == set_id:
             if existing.practice_mode in ("verified_practice", "verified_subset"):
+                _, practice_svc = _hydrated_practice_service(context.repository, existing)
                 try:
                     if existing.kind == "quiz":
                         view = practice_svc.get_quiz(existing.session_id, context=p_ctx)
@@ -847,7 +786,6 @@ def start_study_practice(
                     )
                 return _flashcard_view_payload(existing, None, record)
 
-    # Fresh practice start: prefer verified full set -> verified subset -> unverified draft review
     draft_svc = F2StudyDraftService(context.repository)
     try:
         review = draft_svc.review(record.resource, context=context.to_source_context())
@@ -855,11 +793,13 @@ def start_study_practice(
         raise _study_error_to_http(exc.code, str(exc)) from exc
 
     receipt = review.validation
+    _, practice_svc = _hydrated_practice_service(context.repository)
+
     if receipt.release_ready:
         try:
             if isinstance(record.resource, QuizSet):
                 view = practice_svc.start_quiz(record.resource, context=p_ctx)
-                state = DraftPracticeSessionState(
+                state = StudySessionData(
                     session_id=view.session_id,
                     set_id=set_id,
                     workspace_id=context.workspace_id,
@@ -869,7 +809,7 @@ def start_study_practice(
                     is_verified=True,
                     resource=record.resource,
                     resource_digest=receipt.resource_digest,
-                    source_snapshot_digest=current_digest,
+                    source_snapshot_digest=receipt.source_snapshot_digest or current_digest,
                 )
                 store.save_session(state)
                 record.active_session_id = state.session_id
@@ -883,7 +823,7 @@ def start_study_practice(
                     receipt,
                 )
             view = practice_svc.start_flashcards(record.resource, context=p_ctx)
-            state = DraftPracticeSessionState(
+            state = StudySessionData(
                 session_id=view.session_id,
                 set_id=set_id,
                 workspace_id=context.workspace_id,
@@ -893,7 +833,7 @@ def start_study_practice(
                 is_verified=True,
                 resource=record.resource,
                 resource_digest=receipt.resource_digest,
-                source_snapshot_digest=current_digest,
+                source_snapshot_digest=receipt.source_snapshot_digest or current_digest,
             )
             store.save_session(state)
             record.active_session_id = state.session_id
@@ -916,7 +856,7 @@ def start_study_practice(
             )
             if isinstance(subset, QuizSet):
                 view = practice_svc.start_quiz(subset, context=p_ctx)
-                state = DraftPracticeSessionState(
+                state = StudySessionData(
                     session_id=view.session_id,
                     set_id=set_id,
                     workspace_id=context.workspace_id,
@@ -926,7 +866,7 @@ def start_study_practice(
                     is_verified=True,
                     resource=subset,
                     resource_digest=subset_receipt.resource_digest,
-                    source_snapshot_digest=current_digest,
+                    source_snapshot_digest=subset_receipt.source_snapshot_digest or current_digest,
                 )
                 store.save_session(state)
                 record.active_session_id = state.session_id
@@ -940,7 +880,7 @@ def start_study_practice(
                     subset_receipt,
                 )
             view = practice_svc.start_flashcards(subset, context=p_ctx)
-            state = DraftPracticeSessionState(
+            state = StudySessionData(
                 session_id=view.session_id,
                 set_id=set_id,
                 workspace_id=context.workspace_id,
@@ -950,7 +890,7 @@ def start_study_practice(
                 is_verified=True,
                 resource=subset,
                 resource_digest=subset_receipt.resource_digest,
-                source_snapshot_digest=current_digest,
+                source_snapshot_digest=subset_receipt.source_snapshot_digest or current_digest,
             )
             store.save_session(state)
             record.active_session_id = state.session_id
@@ -959,7 +899,6 @@ def start_study_practice(
         except (StudyDraftError, PracticeError) as exc:
             raise _study_error_to_http(exc.code, str(exc)) from exc
 
-    # No verified items (or caller requested full unverified draft review)
     has_blocking_issue = (
         receipt.status == "REJECTED"
         or bool(receipt.issues)
@@ -976,7 +915,7 @@ def start_study_practice(
             "Bộ học đang ở trạng thái REVIEW_REQUIRED (chưa chứng minh tự động được đáp án/giải thích). Xác nhận chế độ xem nháp để tự rà soát theo trích dẫn nguồn.",
         )
 
-    state = DraftPracticeSessionState(
+    state = StudySessionData(
         session_id=str(uuid4()),
         set_id=set_id,
         workspace_id=context.workspace_id,
@@ -1008,9 +947,8 @@ def start_study_practice(
 def submit_quiz_practice(
     session_id: str,
     req: SubmitQuizPracticeRequest,
-    request: Request,
     context: StudyRuntimeContext = Depends(resolve_study_context),
-    store: InMemoryStudyStore = Depends(get_study_store),
+    store: StudyStoreProtocol = Depends(get_study_store),
 ) -> dict[str, Any]:
     session = store.get_session(session_id, context.workspace_id, context.learner_id)
     if session is None or session.kind != "quiz":
@@ -1021,7 +959,7 @@ def submit_quiz_practice(
         raise _study_error_to_http("SESSION_NOT_FOUND", "Bộ học của phiên không còn tồn tại.")
 
     current_digest = _snapshot_digest(context.repository, record.source_ids)
-    if current_digest != session.source_snapshot_digest:
+    if current_digest != record.source_snapshot_digest:
         raise _study_error_to_http("SOURCE_CHANGED", "Tài liệu nguồn đã thay đổi sau khi bắt đầu làm bài. Hãy tạo lại bộ học.")
 
     try:
@@ -1034,15 +972,17 @@ def submit_quiz_practice(
     except (ValidationError, ValueError) as exc:
         raise _study_error_to_http("INVALID_SUBMISSION", "Dữ liệu nộp bài không hợp lệ.") from exc
 
-    practice_svc = F2PracticeService(context.repository, sessions=store.practice_repo)
     p_ctx = context.to_practice_context()
 
     if session.practice_mode in ("verified_practice", "verified_subset"):
+        p_repo, practice_svc = _hydrated_practice_service(context.repository, session)
         try:
             result = practice_svc.submit_quiz(session_id, submission, context=p_ctx)
         except PracticeError as exc:
             raise _study_error_to_http(exc.code, str(exc)) from exc
 
+        mem_session = p_repo.get(session_id)
+        canonical = mem_session.submission if isinstance(mem_session, QuizPracticeSession) else submission
         payload = {
             "session_id": result.session_id,
             "set_id": record.set_id,
@@ -1118,15 +1058,18 @@ def submit_quiz_practice(
                 for it in preview.result.items
             ],
         }
-        session = replace(session, submission=canonical)
 
-    updated_session = replace(session, last_result=payload, updated_at=_now_iso())
+    updated_session = replace(
+        session,
+        submission=canonical,
+        last_result=payload,
+        updated_at=_now_iso(),
+    )
     store.save_session(updated_session)
     record.last_score_percent = float(payload["score_percent"])
     record.last_result = payload
     record.updated_at = _now_iso()
     store.save_set(record)
-    _persist_set_if_configured(request, record)
     return payload
 
 
@@ -1134,9 +1077,8 @@ def submit_quiz_practice(
 def flashcard_practice_action(
     session_id: str,
     req: FlashcardActionRequest,
-    request: Request,
     context: StudyRuntimeContext = Depends(resolve_study_context),
-    store: InMemoryStudyStore = Depends(get_study_store),
+    store: StudyStoreProtocol = Depends(get_study_store),
 ) -> dict[str, Any]:
     session = store.get_session(session_id, context.workspace_id, context.learner_id)
     if session is None or session.kind != "flashcards":
@@ -1147,10 +1089,9 @@ def flashcard_practice_action(
         raise _study_error_to_http("SESSION_NOT_FOUND", "Bộ thẻ của phiên không còn tồn tại.")
 
     current_digest = _snapshot_digest(context.repository, record.source_ids)
-    if current_digest != session.source_snapshot_digest:
+    if current_digest != record.source_snapshot_digest:
         raise _study_error_to_http("SOURCE_CHANGED", "Tài liệu nguồn đã thay đổi sau khi mở bộ thẻ. Hãy tạo lại bộ thẻ.")
 
-    practice_svc = F2PracticeService(context.repository, sessions=store.practice_repo)
     p_ctx = context.to_practice_context()
 
     if req.action == "mastered":
@@ -1165,9 +1106,9 @@ def flashcard_practice_action(
             record.mastered_ids.discard(req.card_id)
         record.updated_at = _now_iso()
         store.save_set(record)
-        _persist_set_if_configured(request, record)
 
         if session.practice_mode in ("verified_practice", "verified_subset"):
+            _, practice_svc = _hydrated_practice_service(context.repository, session)
             try:
                 view = practice_svc.get_flashcard(session_id, context=p_ctx)
                 return _flashcard_view_payload(session, view, record)
@@ -1176,17 +1117,28 @@ def flashcard_practice_action(
         return _flashcard_view_payload(session, None, record)
 
     if session.practice_mode in ("verified_practice", "verified_subset"):
+        p_repo, practice_svc = _hydrated_practice_service(context.repository, session)
         try:
             if req.action == "flip":
                 view = practice_svc.flip_flashcard(session_id, card_id=req.card_id, context=p_ctx)
             else:
                 direction = "next" if req.action == "next" else "previous"
                 view = practice_svc.move_flashcard(session_id, direction, card_id=req.card_id, context=p_ctx)
-            return _flashcard_view_payload(session, view, record)
+            mem_session = p_repo.get(session_id)
+            if isinstance(mem_session, FlashcardPracticeSession):
+                updated_sess = replace(
+                    session,
+                    current_index=mem_session.current_index,
+                    revealed=mem_session.revealed,
+                    updated_at=_now_iso(),
+                )
+                store.save_session(updated_sess)
+            else:
+                updated_sess = session
+            return _flashcard_view_payload(updated_sess, view, record)
         except PracticeError as exc:
             raise _study_error_to_http(exc.code, str(exc)) from exc
 
-    # Unverified draft mode flashcard navigation/flip
     assert isinstance(session.resource, FlashcardDeck)
     cards = session.resource.cards
     if req.card_id != cards[session.current_index].card_id:

@@ -128,12 +128,26 @@ class EmailFSMState(str, Enum):
     """
     DRAFT = "DRAFT"
     APPROVED = "APPROVED"
+    SENDING = "SENDING"
     SENT = "SENT"
     FAILED = "FAILED"
     DELIVERY_UNKNOWN = "DELIVERY_UNKNOWN"
 
 
-class EmailDraftRecord(BaseModel):
+class AttachmentSnapshot(BaseModel):
+    doc_id: str
+    version_id: str
+    doc_name: str
+    file_hash: str
+
+
+class DraftSnapshotFields(BaseModel):
+    revision: int = 0
+    attachment_snapshot: List[AttachmentSnapshot] = Field(default_factory=list)
+    dispatch_mode: Optional[str] = None
+
+
+class EmailDraftRecord(DraftSnapshotFields):
     """Feature 3: Table EmailDraft in WorkspaceAI Database Schema.
     Stores email draft with SHA-256 integrity hash, FSM state, and audit timestamp."""
     id: UUID = Field(default_factory=uuid.uuid4)
@@ -150,7 +164,7 @@ class EmailDraftRecord(BaseModel):
 
 
 class CreateDraftRequest(BaseModel):
-    workspace_id: UUID
+    workspace_id: Union[UUID, str]
     recipients: Union[List[str], str]
     subject: str
     body: str
@@ -159,11 +173,14 @@ class CreateDraftRequest(BaseModel):
 
 
 class ApproveDraftRequest(BaseModel):
+    expected_mode: Optional[str] = None
+    revision: Optional[int] = None
+    attachment_snapshot: Optional[List[AttachmentSnapshot]] = None
     recipients: Optional[Union[List[str], str]] = None
     subject: Optional[str] = None
     body: Optional[str] = None
     attachments: Optional[List[str]] = None
-    user_confirmed: bool = True
+    user_confirmed: bool = False
 
 
 class EmailState(str, Enum):
@@ -175,7 +192,7 @@ class EmailState(str, Enum):
     FAILED_RETRYABLE = "FAILED_RETRYABLE"
 
 
-class EmailDraftPayload(BaseModel):
+class EmailDraftPayload(DraftSnapshotFields):
     draft_id: str
     recipient_email: str
     subject: str
@@ -193,7 +210,7 @@ class EmailApproveRequest(BaseModel):
     recipient_email: str
     subject: str
     body: str
-    user_confirmed: bool = True
+    user_confirmed: bool = False
 
 
 class UserRequest(BaseModel):

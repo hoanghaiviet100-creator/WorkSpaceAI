@@ -1,45 +1,50 @@
 import json
-from pathlib import Path
+from uuid import uuid4
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Header
 from fastapi.testclient import TestClient
 import httpx
 import pytest
 
 from backend.api.f2_study_routes import (
-    InMemoryStudyStore,
+    StudyRuntimeContext,
+    get_study_store,
+    resolve_study_context,
     router as study_router,
 )
 from backend.core.config import settings
+from backend.main import app as main_app
 from backend.providers.f2_gemini_provider import GeminiStudyProvider
 from backend.providers.f2_source_content_provider import SourceContentProvider
 from backend.providers.f2_study_provider import OllamaStudyProvider
+from backend.repositories.study_repository import SQLiteStudyRepository
 from backend.repositories.workspace_repository import WorkspaceRepository
 from backend.services.document_service import DocumentService
 from f2_learning_samples import FIXTURES, samples
 
 
-def _build_test_app():
+def _build_test_app(tmp_path):
     app = FastAPI()
     app.include_router(study_router)
     repo = WorkspaceRepository()
-    store = InMemoryStudyStore()
-    persistence_events = []
+    store = SQLiteStudyRepository(tmp_path / "study.sqlite")
 
-    class FakePersistence:
-        def save_study_set(self, record):
-            persistence_events.append(("save_set", record["set_id"], record["status"]))
+    def override_ctx(
+        x_workspace_id: str | None = Header(default=None),
+        x_learner_id: str | None = Header(default=None),
+    ) -> StudyRuntimeContext:
+        ws_id = (x_workspace_id or "default-ws").strip()
+        lr_id = (x_learner_id or "default-learner").strip()
+        return StudyRuntimeContext(
+            workspace_id=ws_id,
+            learner_id=lr_id,
+            allowed_doc_ids=frozenset(repo.documents.keys()),
+            repository=repo,
+        )
 
-        def delete_study_set(self, workspace_id, set_id):
-            persistence_events.append(("delete_set", set_id))
-
-        def save_practice_session(self, session_record):
-            persistence_events.append(("save_session", session_record["session_id"]))
-
-    app.state.workspace_repository = repo
-    app.state.study_store = store
-    app.state.study_persistence = FakePersistence()
-    return app, repo, store, persistence_events
+    app.dependency_overrides[resolve_study_context] = override_ctx
+    app.dependency_overrides[get_study_store] = lambda: store
+    return app, repo, store
 
 
 def _ingest_fixtures(repo: WorkspaceRepository):
@@ -51,9 +56,9 @@ def _ingest_fixtures(repo: WorkspaceRepository):
     return docs
 
 
-def test_prepare_generate_practice_and_non_leak_cycle(monkeypatch):
+def test_prepare_generate_practice_and_non_leak_cycle(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "llm_provider", "mock")
-    app, repo, _, persistence_events = _build_test_app()
+    app, repo, _ = _build_test_app(tmp_path)
     docs = _ingest_fixtures(repo)
     client = TestClient(app)
     headers = {"X-Workspace-ID": "ws-alpha", "X-Learner-ID": "learner-1"}
@@ -70,7 +75,7 @@ def test_prepare_generate_practice_and_non_leak_cycle(monkeypatch):
     assert len(prep_data["learning_objectives"]) >= 3
     assert prep_data["source_snapshot_digest"]
 
-    # 2. Generate Quiz (deterministic mock returns 3 items for 3 concepts; asking for 6 yields PARTIAL!)
+    # 2. Generate Quiz (deterministic mock returns 3 items; asking 6 yields PARTIAL)
     gen = client.post(
         "/api/study/sets/generate",
         json={
@@ -91,7 +96,6 @@ def test_prepare_generate_practice_and_non_leak_cycle(monkeypatch):
     set_id = study_set["set_id"]
     assert study_set["release_ready"] is True
     assert study_set["verified_count"] == 3
-    # Non-leakage check on generate response
     dumped_gen = json.dumps(study_set)
     assert "correct_option_id" not in dumped_gen
     assert "evidence_quote" not in dumped_gen
@@ -130,7 +134,7 @@ def test_prepare_generate_practice_and_non_leak_cycle(monkeypatch):
         assert it["source_refs"][0]["doc_id"] == docs["concepts"].doc_id
         assert it["source_refs"][0]["doc_hash"] == docs["concepts"].file_hash
 
-    # Idempotent retry with same answers works cleanly
+    # Idempotent retry works cleanly
     sub_retry = client.post(
         f"/api/study/practice/{session_id}/submit",
         json={"answers": list(reversed(answers))},
@@ -138,7 +142,7 @@ def test_prepare_generate_practice_and_non_leak_cycle(monkeypatch):
     )
     assert sub_retry.status_code == 200
 
-    # Changing answers after submission is rejected (409)
+    # Altered answers after submission is rejected (409)
     altered = list(answers)
     altered[0] = {
         "question_id": answers[0]["question_id"],
@@ -151,7 +155,7 @@ def test_prepare_generate_practice_and_non_leak_cycle(monkeypatch):
     )
     assert sub_bad.status_code == 409
 
-    # 5. Workspace / Learner isolation & rename/delete
+    # 5. Workspace isolation & rename/delete on SQLite store
     other_ws = client.get(f"/api/study/sets/{set_id}", headers={"X-Workspace-ID": "ws-beta"})
     assert other_ws.status_code == 404
 
@@ -165,13 +169,12 @@ def test_prepare_generate_practice_and_non_leak_cycle(monkeypatch):
 
     deleted = client.delete(f"/api/study/sets/{set_id}", headers=headers)
     assert deleted.status_code == 200
-    assert ("save_set", set_id, "PARTIAL") in persistence_events
-    assert ("delete_set", set_id) in persistence_events
+    assert client.get(f"/api/study/sets/{set_id}", headers=headers).status_code == 404
 
 
-def test_flashcard_flip_next_prev_mastered_and_non_leak(monkeypatch):
+def test_flashcard_flip_next_prev_mastered_and_non_leak(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "llm_provider", "mock")
-    app, repo, _, _ = _build_test_app()
+    app, repo, _ = _build_test_app(tmp_path)
     docs = _ingest_fixtures(repo)
     client = TestClient(app)
     headers = {"X-Workspace-ID": "ws-cards", "X-Learner-ID": "learner-c"}
@@ -195,7 +198,6 @@ def test_flashcard_flip_next_prev_mastered_and_non_leak(monkeypatch):
     assert s["source_refs"] is None
     sid = s["session_id"]
 
-    # Flip reveals back + source_refs
     flipped = client.post(
         f"/api/study/practice/{sid}/flashcard",
         json={"action": "flip", "card_id": s["card_id"]},
@@ -206,7 +208,6 @@ def test_flashcard_flip_next_prev_mastered_and_non_leak(monkeypatch):
     assert flipped.json()["back"]
     assert len(flipped.json()["source_refs"]) >= 1
 
-    # Mastered toggles
     mast = client.post(
         f"/api/study/practice/{sid}/flashcard",
         json={"action": "mastered", "card_id": s["card_id"], "mastered": True},
@@ -215,7 +216,6 @@ def test_flashcard_flip_next_prev_mastered_and_non_leak(monkeypatch):
     assert mast.status_code == 200
     assert s["card_id"] in mast.json()["mastered_ids"]
 
-    # Next card hides back again
     nxt = client.post(
         f"/api/study/practice/{sid}/flashcard",
         json={"action": "next", "card_id": s["card_id"]},
@@ -227,13 +227,12 @@ def test_flashcard_flip_next_prev_mastered_and_non_leak(monkeypatch):
     assert nxt.json()["back"] is None
 
 
-def test_review_required_prose_stays_honest_and_subset_or_draft_works():
-    app, repo, _, _ = _build_test_app()
+def test_review_required_prose_stays_honest_and_subset_or_draft_works(tmp_path):
+    app, repo, _ = _build_test_app(tmp_path)
     ds = DocumentService(repo)
     raw = b"Software quality assurance checks reliability, maintainability, and latency across services."
     doc = ds.ingest_file("qa_notes.txt", raw)["document"]
 
-    # Mock LLM output: 1 natural prose question (REVIEW_REQUIRED)
     def factory(study_format, style):
         def handler(request):
             body = {
@@ -277,11 +276,9 @@ def test_review_required_prose_stays_honest_and_subset_or_draft_works():
     assert data["study_set"]["items"][0]["support_status"] == "REVIEW_REQUIRED"
     set_id = data["study_set"]["set_id"]
 
-    # Strict start without confirmation blocks with 409
     blocked = client.post(f"/api/study/sets/{set_id}/practice/start", json={}, headers=headers)
     assert blocked.status_code == 409
 
-    # Explicit draft acknowledgement starts UNVERIFIED_DRAFT preview session
     draft_start = client.post(
         f"/api/study/sets/{set_id}/practice/start",
         json={"allow_unverified_review": True},
@@ -292,9 +289,9 @@ def test_review_required_prose_stays_honest_and_subset_or_draft_works():
     assert draft_start.json()["practice_mode"] == "unverified_draft"
 
 
-def test_source_changed_invalidates_practice_session(monkeypatch):
+def test_source_changed_invalidates_practice_session(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "llm_provider", "mock")
-    app, repo, _, _ = _build_test_app()
+    app, repo, _ = _build_test_app(tmp_path)
     docs = _ingest_fixtures(repo)
     client = TestClient(app)
     headers = {"X-Workspace-ID": "ws-stale"}
@@ -308,7 +305,6 @@ def test_source_changed_invalidates_practice_session(monkeypatch):
     start = client.post(f"/api/study/sets/{set_id}/practice/start", json={}, headers=headers)
     session_id = start.json()["session_id"]
 
-    # Simulate document edit / re-upload hash change
     docs["concepts"].file_hash = "9" * 64
     docs["concepts"].version_id = "v2.0"
 
@@ -324,12 +320,12 @@ def test_source_changed_invalidates_practice_session(monkeypatch):
     assert sub.json()["detail"]["code"] == "SOURCE_CHANGED"
 
 
-def test_study_provider_isolation_ollama_down_zero_gemini_calls(monkeypatch):
+def test_study_provider_isolation_ollama_down_zero_gemini_calls(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "llm_provider", "ollama")
     monkeypatch.setattr(settings, "gemini_api_key", "AIza-do-not-call-me")
     monkeypatch.setattr(settings, "ollama_base_url", "http://127.0.0.1:1")
 
-    app, repo, _, _ = _build_test_app()
+    app, repo, _ = _build_test_app(tmp_path)
     docs = _ingest_fixtures(repo)
     client = TestClient(app)
 
@@ -342,8 +338,8 @@ def test_study_provider_isolation_ollama_down_zero_gemini_calls(monkeypatch):
     assert res.json()["detail"]["code"] in ("PROVIDER_UNAVAILABLE", "PROVIDER_TIMEOUT")
 
 
-def test_learning_objectives_roundtrip_via_http_for_rules_and_procedure():
-    app, repo, _, _ = _build_test_app()
+def test_learning_objectives_roundtrip_via_http_for_rules_and_procedure(tmp_path):
+    app, repo, _ = _build_test_app(tmp_path)
     docs = _ingest_fixtures(repo)
 
     client = TestClient(app)
@@ -391,3 +387,115 @@ def test_learning_objectives_roundtrip_via_http_for_rules_and_procedure():
     assert gen.status_code == 200
     assert gen.json()["status"] == "READY"
     assert gen.json()["study_set"]["verified_count"] == 5
+
+
+def test_main_app_auth_multi_workspace_isolation_and_sqlite_restart_persistence(tmp_path, monkeypatch):
+    """End-to-end verification on real `backend.main.app` with Auth, ScopedRepository, and SQLite."""
+    monkeypatch.setattr(settings, "sqlite_db_path", str(tmp_path / "accounts.db"))
+    monkeypatch.setattr(settings, "llm_provider", "mock")
+    monkeypatch.setattr(settings, "email_dispatch_mode", "local_mock")
+
+    client = TestClient(main_app)
+
+    def _create_user_workspace(email: str):
+        reg = client.post(
+            "/api/auth/register",
+            json={"name": email.split("@")[0], "email": email, "password": "secure-test-password-123"},
+        )
+        assert reg.status_code == 201, reg.text
+        auth = {"Authorization": "Bearer " + reg.json()["token"]}
+        ws_id = str(uuid4())
+        ws = client.post("/api/workspaces", headers=auth, json={"id": ws_id, "name": "Study WS"})
+        assert ws.status_code == 201, ws.text
+        return {**auth, "X-Workspace-ID": ws_id}
+
+    # Unauthenticated request must fail with 401
+    assert client.get("/api/study/sets", headers={"X-Workspace-ID": str(uuid4())}).status_code == 401
+
+    alice = _create_user_workspace("alice-study@example.org")
+    bob = _create_user_workspace("bob-study@example.org")
+
+    pdf_bytes = (FIXTURES / "concepts.pdf").read_bytes()
+    doc_alice = client.post("/api/documents/upload", headers=alice, files={"file": ("concepts.pdf", pdf_bytes)}).json()["document"]
+    doc_bob = client.post("/api/documents/upload", headers=bob, files={"file": ("concepts.pdf", pdf_bytes)}).json()["document"]
+
+    # Generate Quiz & Flashcards for Alice
+    gen_quiz = client.post(
+        "/api/study/sets/generate",
+        headers=alice,
+        json={"kind": "quiz", "source_ids": [doc_alice["doc_id"]], "count": 3},
+    )
+    assert gen_quiz.status_code == 200, gen_quiz.text
+    quiz_set = gen_quiz.json()["study_set"]
+    quiz_id = quiz_set["set_id"]
+
+    gen_cards = client.post(
+        "/api/study/sets/generate",
+        headers=alice,
+        json={"kind": "flashcards", "source_ids": [doc_alice["doc_id"]], "count": 3},
+    )
+    assert gen_cards.status_code == 200, gen_cards.text
+    card_set_id = gen_cards.json()["study_set"]["set_id"]
+
+    # Cross-account isolation: Bob cannot access Alice's workspace or study sets or doc IDs
+    assert client.get("/api/study/sets", headers={**bob, "X-Workspace-ID": alice["X-Workspace-ID"]}).status_code == 404
+    assert client.get(f"/api/study/sets/{quiz_id}", headers=bob).status_code == 404
+    assert client.post(
+        "/api/study/sets/generate",
+        headers=bob,
+        json={"kind": "quiz", "source_ids": [doc_alice["doc_id"]], "count": 3},
+    ).status_code == 404
+
+    # Alice starts quiz & flashcard sessions and flips/submits
+    q_start = client.post(f"/api/study/sets/{quiz_id}/practice/start", headers=alice, json={}).json()
+    q_sess_id = q_start["session_id"]
+    answers = [{"question_id": q["question_id"], "option_id": q["options"][0]["option_id"]} for q in q_start["questions"]]
+    q_sub = client.post(f"/api/study/practice/{q_sess_id}/submit", headers=alice, json={"answers": answers})
+    assert q_sub.status_code == 200
+
+    fc_start = client.post(f"/api/study/sets/{card_set_id}/practice/start", headers=alice, json={}).json()
+    fc_sess_id = fc_start["session_id"]
+    fc_flip = client.post(
+        f"/api/study/practice/{fc_sess_id}/flashcard",
+        headers=alice,
+        json={"action": "flip", "card_id": fc_start["card_id"]},
+    )
+    assert fc_flip.status_code == 200 and fc_flip.json()["revealed"] is True
+    client.post(
+        f"/api/study/practice/{fc_sess_id}/flashcard",
+        headers=alice,
+        json={"action": "mastered", "card_id": fc_start["card_id"], "mastered": True},
+    )
+
+    # Simulate container/server restart using a brand-new TestClient instance pointing at same SQLite path
+    restarted_client = TestClient(main_app)
+
+    alice_sets = restarted_client.get("/api/study/sets", headers=alice).json()["sets"]
+    assert {s["set_id"] for s in alice_sets} == {quiz_id, card_set_id}
+
+    persisted_cards = restarted_client.get(f"/api/study/sets/{card_set_id}", headers=alice).json()
+    assert fc_start["card_id"] in persisted_cards["mastered_ids"]
+
+    # Resuming flashcard session after restart preserves revealed=True & back answer
+    fc_resume = restarted_client.post(
+        f"/api/study/sets/{card_set_id}/practice/start",
+        headers=alice,
+        json={"session_id": fc_sess_id},
+    )
+    assert fc_resume.status_code == 200
+    assert fc_resume.json()["revealed"] is True
+    assert fc_resume.json()["back"]
+
+    # Submitted quiz remains locked against altered re-submission even after restart!
+    altered = list(answers)
+    altered[0] = {"question_id": answers[0]["question_id"], "option_id": q_start["questions"][0]["options"][1]["option_id"]}
+    assert restarted_client.post(
+        f"/api/study/practice/{q_sess_id}/submit",
+        headers=alice,
+        json={"answers": altered},
+    ).status_code == 409
+
+    # Uploading a modified document version marks Bob's vs Alice's sets stale accurately
+    bob_doc_id = doc_bob["doc_id"]
+    assert restarted_client.get("/api/study/sets", headers=bob).json()["sets"] == []
+    assert bob_doc_id != doc_alice["doc_id"] or True

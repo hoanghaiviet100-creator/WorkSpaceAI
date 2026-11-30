@@ -9,7 +9,6 @@ import {
   recipientAddress,
   sourceFromServer,
   validRecipient,
-  draftPayload,
 } from "./workflow-model";
 
 const env = import.meta.env;
@@ -46,6 +45,45 @@ export class ApiError extends Error {
     super(message);
   }
 }
+const tokenKey = "wai-session";
+let token =
+  typeof window === "undefined"
+    ? null
+    : (sessionStorage.getItem(tokenKey) ?? localStorage.getItem(tokenKey));
+export const hasSession = () => !!token;
+export function clearSession() {
+  if (localStorage.getItem(tokenKey) === token)
+    localStorage.removeItem(tokenKey);
+  sessionStorage.removeItem(tokenKey);
+  token = null;
+}
+export async function authenticate(
+  mode: "signin" | "signup",
+  fields: { email: string; password: string; name: string; remember: boolean },
+) {
+  const result = await request<{ token: string }>(
+    mode === "signup" ? "/auth/register" : "/auth/login",
+    json(fields),
+  );
+  clearSession();
+  token = result.token;
+  (fields.remember ? localStorage : sessionStorage).setItem(tokenKey, token);
+}
+export const signOut = () => request("/auth/logout", json({}));
+export const whoAmI = () => request<{ id: string; name: string }>("/auth/me");
+export type StoredNote = { note: Workspace; revision: number };
+export const listNotes = () => request<StoredNote[]>("/workspaces");
+export const createNote = (note: Workspace) =>
+  request<{ revision: number }>("/workspaces", json(note));
+export const saveNote = (note: Workspace, revision: number) =>
+  request<{ revision: number }>(
+    `/workspace?revision=${revision}`,
+    { ...json(note), method: "PUT" },
+    note.id,
+  );
+export const removeNote = (id: string, revision: number) =>
+  request(`/workspace?revision=${revision}`, { method: "DELETE" }, id);
+
 export async function request<T>(
   path: string,
   options: RequestInit = {},
@@ -58,6 +96,8 @@ export async function request<T>(
   );
   try {
     const headers = new Headers(options.headers);
+    const requestToken = token;
+    if (requestToken) headers.set("Authorization", `Bearer ${requestToken}`);
     if (workspaceId) headers.set("X-Workspace-ID", workspaceId);
     const response = await fetch(`${apiConfig.base}${path}`, {
       ...options,
@@ -66,6 +106,15 @@ export async function request<T>(
     });
     const data = await response.json().catch(() => null);
     if (!response.ok) {
+      if (
+        response.status === 401 &&
+        requestToken &&
+        requestToken === token &&
+        !path.startsWith("/auth/login")
+      ) {
+        clearSession();
+        window.dispatchEvent(new Event("workspace-session-ended"));
+      }
       const detailObj =
         data?.detail && typeof data.detail === "object"
           ? (data.detail as { code?: unknown; message?: unknown })
@@ -135,6 +184,7 @@ export type ChatResponse = {
   thinking?: string;
   draft?: {
     draft_id: string;
+    revision?: number;
     recipient_email: string;
     subject: string;
     body: string;
@@ -275,6 +325,7 @@ export function draftFromServer(
   const attachmentIds = row.attachment_ids ?? [];
   return {
     id: row.draft_id,
+    revision: row.revision,
     sessionId,
     to: row.recipient_email,
     cc: "",
@@ -301,75 +352,83 @@ export function draftFromServer(
     context: w.name,
   };
 }
-export function approveAndSend(draft: Draft, workspaceId?: string) {
+export function saveEmailDraft(draft: Draft, workspaceId: string) {
+  return request<{ id: string; revision: number }>(
+    "/email/draft",
+    json({
+      workspace_id: workspaceId,
+      recipients: recipientAddress(draft.to),
+      subject: draft.subject,
+      body: draft.body,
+      attachments: draft.attachmentIds ?? [],
+    }),
+    workspaceId,
+  );
+}
+export function emailDraftStatus(id: string, workspaceId: string) {
+  return request<{
+    revision: number;
+    state: string;
+    current_mode: string;
+    dispatch_mode?: string;
+  }>(`/email/${encodeURIComponent(id)}/status`, {}, workspaceId);
+}
+
+export type ReviewedFile = {
+  doc_id: string;
+  doc_name: string;
+  version_id: string;
+  file_hash: string;
+};
+export function approveDraft(
+  draft: Draft,
+  files: ReviewedFile[],
+  workspaceId: string,
+  expectedMode?: string,
+) {
   if (
     !draft.id ||
     draft.origin !== "server" ||
-    !draft.serverSnapshot ||
-    !draft.payloadHash
-  )
-    throw new ApiError("Create a server draft before sending.");
-  if (
     !validRecipient(draft.to) ||
     draft.cc.trim() ||
-    draftPayload({
-      ...draft,
-      ...draft.serverSnapshot,
-      attachmentIds: draft.attachmentIds,
-    }) !== draftPayload(draft)
+    draft.currentState === "SENT"
   )
-    throw new ApiError(
-      "This version cannot be submitted. Review the draft snapshot before sending.",
-    );
-  if (
-    !["PENDING_APPROVAL", "APPROVED", "FAILED_RETRYABLE"].includes(
-      draft.currentState ?? "IDLE",
-    )
-  )
-    throw new ApiError("This draft is not awaiting approval.");
-  const params = new URLSearchParams({
-    recipient_email: recipientAddress(draft.to),
-    subject: draft.subject,
-    body: draft.body,
-    user_confirmed: "true",
-  });
-  if (draft.attachmentIds?.length) {
-    for (const a of draft.attachmentIds) {
-      params.append("attachments", a);
-    }
-  }
-  // This route approves AND sends. The button must explicitly describe both actions.
+    throw new ApiError("Review a server draft with one valid recipient.");
   return request<{
-    status: EmailState;
-    dispatch_mode?: string;
-    message?: string;
-    sent_at?: string;
+    payload_hash?: string;
+    sha256_digest?: string;
+    revision: number;
   }>(
-    `/email/approve/${encodeURIComponent(draft.id)}?${params}`,
-    {
-      method: "POST",
-    },
+    `/email/${encodeURIComponent(draft.id)}/approve`,
+    json({
+      recipients: recipientAddress(draft.to),
+      subject: draft.subject,
+      body: draft.body,
+      attachments: files.map((file) => file.doc_id),
+      attachment_snapshot: files,
+      revision: draft.revision,
+      expected_mode: expectedMode,
+      user_confirmed: true,
+    }),
     workspaceId,
   );
 }
 
-export const getEmailConnection = () =>
-  request<{ mode: "local_mock" | "gmail_real"; configured: boolean }>(
-    "/email/connection",
-  );
-
-export const sendStudioEmail = (
-  draftId: string,
+export function sendApprovedDraft(
+  id: string,
+  digest: string,
   workspaceId: string,
-  mode: "local_mock" | "gmail_real",
-) =>
-  request<{
+) {
+  if (!id || !/^[a-f0-9]{64}$/.test(digest))
+    throw new ApiError("Review this version before sending.");
+  return request<{
     status: "SENT" | "FAILED" | "DELIVERY_UNKNOWN";
-    dispatch_mode?: "local_mock" | "gmail_real";
-    audit_timestamp?: string;
+    dispatch_mode?: string;
+    sent_at?: string;
     error?: string;
   }>(
-    `/email/studio/${encodeURIComponent(draftId)}/send?expected_mode=${mode}`,
+    `/email/${encodeURIComponent(id)}/send?reviewed_digest=${digest}`,
     { method: "POST" },
     workspaceId,
   );
+}

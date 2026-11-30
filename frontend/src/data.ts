@@ -89,6 +89,7 @@ export type Suggestion = {
   completionPct?: number;
 };
 export type Draft = {
+  revision?: number;
   serverCitations?: string[];
   to: string;
   cc: string;
