@@ -139,8 +139,9 @@ class WorkspaceRepository:
     def get_next_version_id(self, doc_name: str) -> str:
         """Computes the next version identifier (e.g. 'v1', 'v2') for a document name."""
         clean_name = doc_name.lower().strip()
-        count = sum(1 for d in self.documents.values() if d.doc_name.lower().strip() == clean_name)
-        return f"v{count + 1}"
+        versions = [int(d.version_id[1:]) for d in self.documents.values()
+                    if d.doc_name.lower().strip() == clean_name and re.fullmatch(r"v[0-9]+", d.version_id)]
+        return f"v{max(versions, default=0) + 1}"
 
     def set_selected_documents(self, doc_ids: List[str]) -> None:
         """Updates the selection state across all documents in the library."""
@@ -209,10 +210,9 @@ class WorkspaceRepository:
         doc = self.get_document(doc_id)
         if not doc:
             return None
-        old_name = doc.doc_name
         doc.doc_name = new_name.strip()
         for c in self.chunks:
-            if c.doc_id == doc.doc_id or c.doc_name == old_name:
+            if c.doc_id == doc.doc_id:
                 c.doc_name = new_name.strip()
         self._invalidate_caches()
         self._rebuild_index()
@@ -222,6 +222,8 @@ class WorkspaceRepository:
         """Retrieves page text and metadata for provenance & citation display."""
         lookup = self.build_page_lookup()
         key = (doc_id, page_number)
+        if doc_id in self.documents and not any(c.doc_id == doc_id and c.page_number == page_number for c in self.chunks):
+            return None
         entry = lookup.get(key)
         if not entry:
             entry = lookup.get((doc_id.lower(), page_number))

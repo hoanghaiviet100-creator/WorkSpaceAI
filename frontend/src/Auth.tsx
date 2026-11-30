@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, ArrowRight, Eye, EyeOff, Info } from "lucide-react";
+import { authenticate } from "./api";
 import { Brand, ThemeControl } from "./components";
 
 export type AuthMode = "signin" | "signup" | "reset";
@@ -32,17 +33,20 @@ export default function Auth({
   onClose,
   onHome,
   onPreview,
+  onAuthenticated,
 }: {
   mode: AuthMode;
   onModeChange: (mode: AuthMode) => void;
   onClose: () => void;
   onHome: () => void;
   onPreview: () => void;
+  onAuthenticated?: () => Promise<void>;
 }) {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [remember, setRemember] = useState(false);
   const [errors, setErrors] = useState<FieldErrors>({});
   const [feedback, setFeedback] = useState<Feedback | null>(null);
@@ -78,7 +82,7 @@ export default function Auth({
       detail: "You can explore the demo while accounts are being connected.",
     });
   };
-  const submit = (event: FormEvent<HTMLFormElement>) => {
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const next: FieldErrors = {};
     if (mode === "signup" && !name.trim()) next.name = "Enter your name.";
@@ -98,6 +102,23 @@ export default function Auth({
     const first = Object.keys(next)[0];
     if (first) {
       (form.current?.elements.namedItem(first) as HTMLElement)?.focus();
+      return;
+    }
+    if (onAuthenticated && mode !== "reset") {
+      if (busy) return;
+      setBusy(true);
+      try {
+        await authenticate(mode, { name, email, password, remember });
+        await onAuthenticated();
+      } catch (error) {
+        setFeedback({
+          scope: "form",
+          title: "Sign-in could not be completed.",
+          detail: error instanceof Error ? error.message : "Try again.",
+        });
+      } finally {
+        setBusy(false);
+      }
       return;
     }
     // This frontend has no identity service. Never manufacture an account,
@@ -153,12 +174,14 @@ export default function Auth({
               </h1>
               <p>{text.description}</p>
             </div>
-            <p className="auth-preview-note">
-              <Info size={14} />
-              Sign-in preview · Accounts are not connected yet.
-            </p>
+            {!onAuthenticated && (
+              <p className="auth-preview-note">
+                <Info size={14} />
+                Sign-in preview · Accounts are not connected yet.
+              </p>
+            )}
             {feedback?.scope === "provider" && message}
-            {mode !== "reset" && (
+            {!onAuthenticated && mode !== "reset" && (
               <>
                 <div
                   className="auth-providers"
@@ -341,7 +364,11 @@ export default function Auth({
                 </div>
               )}
               {feedback?.scope === "form" && message}
-              <button className="button primary auth-submit" type="submit">
+              <button
+                className="button primary auth-submit"
+                type="submit"
+                disabled={busy}
+              >
                 {text.submit}
                 <ArrowRight size={16} />
               </button>
@@ -387,10 +414,12 @@ export default function Auth({
               )}
             </div>
           </section>
-          <button className="auth-demo-link" onClick={onPreview}>
-            Explore demo
-            <ArrowRight size={15} />
-          </button>
+          {!onAuthenticated && (
+            <button className="auth-demo-link" onClick={onPreview}>
+              Explore demo
+              <ArrowRight size={15} />
+            </button>
+          )}
         </div>
       </main>
     </div>

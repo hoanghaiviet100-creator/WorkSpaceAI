@@ -627,8 +627,15 @@ class LLMProvider:
             return any(m in body for m in _STATIC_MARKERS)
 
         def _parse_subject_body(text: str) -> Optional[Tuple[str, str]]:
-            """Parse SUBJECT:/BODY: format from LLM output. Reject static templates."""
+            """Validate the structured draft, with support for older text responses."""
             if not text:
+                return None
+            draft = _safe_parse_json(text)
+            if draft is not None:
+                subject, body = draft.get("subject"), draft.get("body")
+                if isinstance(subject, str) and isinstance(body, str):
+                    if subject.strip() and body.strip() and not _is_static_template(body):
+                        return subject.strip(), body.strip()
                 return None
             # Try SUBJECT:/BODY: format (from build_email_prompt)
             if "SUBJECT:" in text and "BODY:" in text:
@@ -653,9 +660,9 @@ class LLMProvider:
             return self._generate_email_deterministic(query, recipient_email)
 
         if provider == "ollama":
-            result = _parse_subject_body(self.call_ollama(prompt) or "")
+            result = _parse_subject_body(self.call_ollama(prompt, enforce_json=True) or "")
         elif provider == "gemini" and self.is_gemini_configured():
-            result = _parse_subject_body(self.call_gemini(prompt) or "")
+            result = _parse_subject_body(self.call_gemini(prompt, enforce_json=True) or "")
         else:
             result = None
 

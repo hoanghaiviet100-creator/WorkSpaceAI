@@ -48,7 +48,7 @@ from backend.services.document_service import UPLOAD_CACHE_DIR
 
 
 def _load_attachments(
-    attachments: List[str], repository: WorkspaceRepository, msg: Optional[MIMEMultipart] = None
+    attachments: List[str], repository: WorkspaceRepository, msg: Optional[MIMEMultipart] = None, read_original=None
 ) -> list[AttachmentSnapshot]:
     """Fingerprint the same bytes and metadata that will be used for each MIME part."""
     if len(attachments) > 20:
@@ -60,11 +60,14 @@ def _load_attachments(
         metadata = repository.documents.get(doc_id)
         if metadata is None or not re.fullmatch(r"[^/\\:\x00-\x1f]+", doc_id) or doc_id in (".", ".."):
             raise ValueError("Tệp đính kèm không thuộc thư viện tài liệu.")
-        path = cache_dir / doc_id
-        if path.resolve().parent != cache_dir or path.is_symlink() or not path.is_file():
-            raise ValueError("Không tìm thấy bản gốc của tệp đính kèm. Vui lòng tải lại.")
-        with path.open("rb") as stream:
-            content = stream.read(remaining + 1)
+        if read_original is not None:
+            content = read_original(doc_id, remaining + 1)
+        else:
+            path = cache_dir / doc_id
+            if path.resolve().parent != cache_dir or path.is_symlink() or not path.is_file():
+                raise ValueError("Không tìm thấy bản gốc của tệp đính kèm. Vui lòng tải lại.")
+            with path.open("rb") as stream:
+                content = stream.read(remaining + 1)
         if len(content) > remaining:
             raise ValueError("Tổng dung lượng tệp đính kèm vượt quá 25 MiB.")
         remaining -= len(content)
@@ -101,7 +104,10 @@ class EmailService:
         draft_repo: Optional[DraftRepository] = None,
         workspace_repo: Optional[WorkspaceRepository] = None,
         provider: Optional[LLMProvider] = None,
+        read_original=None, workspace_id: Optional[str] = None,
     ) -> None:
+        self.read_original = read_original
+        self.workspace_id = workspace_id
         self.draft_repo = draft_repo or draft_repository
         self.workspace_repo = workspace_repo or workspace_repository
         self.provider = provider or llm_provider
@@ -163,6 +169,10 @@ class EmailService:
             }
 
         # Feature 3 Direct Specification: (workspace_id, recipients, subject, body, citations)
+        if self.workspace_id is not None:
+            if workspace_id is not None and str(workspace_id) != self.workspace_id:
+                raise ValueError("Workspace ID mismatch.")
+            workspace_id = self.workspace_id
         if isinstance(workspace_id, str):
             try:
                 ws_uuid = UUID(workspace_id)
@@ -182,6 +192,8 @@ class EmailService:
             if not validate_rfc5322_email(r):
                 raise ValueError(f"Invalid RFC-5322 recipient email address: '{r}'")
 
+        if self.workspace_id and any(key not in self.workspace_repo.documents for key in attachments or []):
+            raise ValueError("Attachment not found in this workspace.")
         new_draft = EmailDraftRecord(
             id=uuid.uuid4(),
             workspace_id=ws_uuid,
@@ -238,7 +250,7 @@ class EmailService:
         ids = attachments if attachments is not None else stored.attachments
         if attachments is None and isinstance(stored, EmailDraftPayload):
             ids = ids or stored.attachment_ids
-        manifest = _load_attachments(ids, self.workspace_repo)
+        manifest = _load_attachments(ids, self.workspace_repo, read_original=self.read_original)
         if attachment_snapshot is not None and attachment_snapshot != manifest:
             raise SecurityError("Attachments changed. Review the current files again.")
         mode = delivery_mode()
@@ -327,7 +339,7 @@ class EmailService:
 
         msg = MIMEMultipart()
         try:
-            manifest = _load_attachments(attachments, self.workspace_repo, msg)
+            manifest = _load_attachments(attachments, self.workspace_repo, msg, self.read_original)
             verify_and_lock_for_send(current_state, expected_digest, recipients, subject, body,
                                      [item.model_dump() for item in manifest], mode)
             if manifest != stored.attachment_snapshot:

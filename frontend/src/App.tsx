@@ -1,3 +1,6 @@
+import type { Account } from "./AccountApp";
+import { createNote } from "./api";
+import { NoteSync } from "./note-sync";
 import { useEffect, useState } from "react";
 import { Check, LogIn, X } from "lucide-react";
 import {
@@ -125,8 +128,22 @@ function initialNotes() {
     ...extra,
   ]);
 }
-export default function App() {
+export default function App({
+  account,
+  onLogout,
+}: {
+  account?: Account;
+  onLogout?: () => Promise<void>;
+}) {
+  const [sync] = useState(() => new NoteSync(account?.notes ?? []));
   const [workspaces, setWorkspaces] = useState<Workspace[]>(() => {
+    if (account)
+      return account.notes.map(({ note }) => {
+        if (note.notebookVersion === 1 && note.threads?.length) return note;
+        const restored = { ...emptyWorkspace(note.name, ""), ...note };
+        if (!restored.threads.length) restored.threads = [newThread()];
+        return notebookWorkspace(migrateWorkspace(restored), false);
+      });
     try {
       const stored = JSON.parse(localStorage.getItem(STORE) || "null");
       if (!Array.isArray(stored)) return initialNotes();
@@ -194,7 +211,8 @@ export default function App() {
   }>();
   useEffect(() => {
     // Fast Refresh can retain pre-migration state without rerunning the initializer.
-    if (workspaces.every((item) => item.notebookVersion === 1)) return;
+    if (account || workspaces.every((item) => item.notebookVersion === 1))
+      return;
     try {
       if (!localStorage.getItem(`${STORE}-before-notebook-v1`))
         localStorage.setItem(
@@ -209,6 +227,7 @@ export default function App() {
     );
   }, [workspaces]);
   useEffect(() => {
+    if (account) return;
     const sync = (event: StorageEvent) => {
       if (event.key !== STORE || !event.newValue) return;
       try {
@@ -230,6 +249,10 @@ export default function App() {
     return () => removeEventListener("storage", sync);
   }, []);
   useEffect(() => {
+    if (account) {
+      void sync.update(workspaces).catch((err) => setNotice(err.message));
+      return;
+    }
     try {
       if (workspaces.some((item) => item.notebookVersion !== 1)) return;
       localStorage.setItem(STORE, JSON.stringify(workspaces));
@@ -269,6 +292,21 @@ export default function App() {
       return () => clearTimeout(t);
     }
   }, [notice]);
+  useEffect(() => {
+    const warn = (event: BeforeUnloadEvent) => {
+      if (sync.dirty) event.preventDefault();
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [sync]);
+  const logout = async () => {
+    try {
+      await sync.update(workspaces);
+      await onLogout?.();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Could not sign out.");
+    }
+  };
   const goHome = () => {
     setIntake(undefined);
     location.hash = "home";
@@ -296,7 +334,7 @@ export default function App() {
     const threadId = workspaces.find((item) => item.id === id)?.threads[0]?.id;
     if (threadId) enter(id, threadId);
   };
-  const create = (
+  const create = async (
     name: string,
     description: string,
     prompt = "",
@@ -308,6 +346,18 @@ export default function App() {
     if (prompt) t.composerDraft = prompt;
     w.notebookVersion = 1;
     w.studioResults = [];
+    if (account) {
+      w.members = [account.name];
+      try {
+        const { revision } = await createNote(w);
+        sync.add({ note: w, revision });
+      } catch (err) {
+        setNotice(
+          err instanceof Error ? err.message : "Could not create notebook.",
+        );
+        return;
+      }
+    }
     setWorkspaces((ws) => assignWorkspaceColors([...ws, w]));
     enter(w.id, t.id, prompt, files);
   };
@@ -349,6 +399,10 @@ export default function App() {
     workspace?.threads.find((t) => t.id === contentRoute.thread) ??
     workspace?.threads[0];
   const openAuth = (mode: AuthMode) => {
+    if (account) {
+      void logout();
+      return;
+    }
     if (!route.auth) {
       const target = safeAuthReturn(location.hash);
       setAuthReturnTo(target);
@@ -371,19 +425,19 @@ export default function App() {
       <AppTools compact={!workspace} />
       <button
         className="button header-sign-in"
-        aria-label="Sign in"
-        title="Sign in"
+        aria-label={account ? "Sign out" : "Sign in"}
+        title={account ? "Sign out" : "Sign in"}
         onClick={() => openAuth("signin")}
       >
         <LogIn size={16} />
-        <span>Sign in</span>
+        <span>{account ? "Sign out" : "Sign in"}</span>
       </button>
     </>
   );
   return (
     <>
       <ThemeRuntime />
-      {route.auth && (
+      {route.auth && !account && (
         <Auth
           mode={route.auth}
           onModeChange={openAuth}
@@ -397,8 +451,8 @@ export default function App() {
       )}
       <div
         className="application-shell"
-        hidden={!!route.auth}
-        inert={!!route.auth}
+        hidden={!!route.auth && !account}
+        inert={!!route.auth && !account}
       >
         <a
           className="skip-link"
@@ -415,6 +469,8 @@ export default function App() {
         {!contentRoute.workspace ? (
           <Home
             fromNote={contentRoute.fromNote === true}
+            accountName={account?.name}
+            signOut={logout}
             workspaces={workspaces}
             open={open}
             create={create}
@@ -442,6 +498,7 @@ export default function App() {
             active={!route.auth}
             fromHome={contentRoute.fromHome === true}
             tools={displayTools}
+            accountName={account?.name}
             onSignIn={() => openAuth("signin")}
             goHome={goHome}
             notify={setNotice}

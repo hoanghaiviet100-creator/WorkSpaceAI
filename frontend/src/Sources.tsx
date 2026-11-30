@@ -174,6 +174,9 @@ export default function Sources({
   onIntakeComplete: (ready: boolean) => void;
 }) {
   const connected = apiFor(workspace.id);
+  const types = connected ? ["PDF", "TXT", "MD", "CSV"] : TYPES;
+  const limit = connected ? 10 : 25;
+  const formats = types.join(", ");
   const [search, setSearch] = useState("");
   const [kind, setKind] = useState("");
   const [alphabetical, setAlphabetical] = useState(false);
@@ -331,13 +334,11 @@ export default function Sources({
   };
   const ingest = async (file: File, replacement?: Source) => {
     const extension = file.name.split(".").pop()?.toLowerCase() || "";
-    if (!TYPES.includes(extension.toUpperCase()))
+    if (!types.includes(extension.toUpperCase()))
+      throw new Error(`Choose one of these formats: ${formats}.`);
+    if (!file.size || file.size > limit * 1024 * 1024)
       throw new Error(
-        "Choose a PDF, Word (.docx), PowerPoint (.pptx), TXT, MD, or CSV file.",
-      );
-    if (!file.size || file.size > 25 * 1024 * 1024)
-      throw new Error(
-        "The file must contain data and be no larger than 25 MB.",
+        `The file must contain data and be no larger than ${limit} MiB.`,
       );
     if (
       replacement &&
@@ -678,7 +679,7 @@ export default function Sources({
               onChange={(event) => setKind(event.target.value)}
             >
               <option value="">All file types</option>
-              {TYPES.map((type) => (
+              {types.map((type) => (
                 <option key={type}>{type}</option>
               ))}
             </select>
@@ -794,7 +795,9 @@ export default function Sources({
               <Check size={13} />
               Answers use selected sources only
             </span>
-            <span>PDF · Word · PowerPoint · up to 25 MB per file</span>
+            <span>
+              {formats} · up to {limit} MiB per file
+            </span>
           </div>
           {dragging && (
             <div className="nb-drop-overlay">
@@ -849,8 +852,7 @@ export default function Sources({
               <Upload size={32} />
               <h3>Upload documents</h3>
               <p>
-                Text-based PDF, Word (.docx), PowerPoint (.pptx), TXT, MD, and
-                CSV. Up to 25 MB per file.
+                {formats}. Up to {limit} MiB per file.
               </p>
               {target.current && (
                 <p>
@@ -868,7 +870,7 @@ export default function Sources({
                 <input
                   ref={input}
                   type="file"
-                  accept={ACCEPT}
+                  accept={connected ? ".pdf,.txt,.md,.csv" : ACCEPT}
                   multiple={!target.current}
                   disabled={busy}
                   aria-label="Choose files from your device"

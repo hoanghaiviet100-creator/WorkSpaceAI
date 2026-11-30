@@ -5,13 +5,12 @@ from importlib import import_module
 from threading import Barrier
 from unittest.mock import MagicMock, Mock
 
-from fastapi.testclient import TestClient
+from tests.fixture_app import feature_client
 import pytest
 
 from backend.algorithms.email_state_machine import verify_and_lock_for_send
 from backend.core.config import settings
 from backend.core.schemas import DocumentMetadata
-from backend.main import app
 from backend.repositories.draft_repository import DraftRepository
 email_module = import_module("backend.services.email_service")
 email_service = email_module.email_service
@@ -34,7 +33,7 @@ def mailbox(tmp_path, monkeypatch):
     monkeypatch.setattr("smtplib.SMTP", smtp)
     relay = smtp.return_value.__enter__.return_value
     relay.sendmail.return_value = {}
-    return TestClient(app), relay
+    return feature_client(), relay
 
 
 def draft_url(client):
@@ -157,7 +156,7 @@ def test_email_drafting_uses_selected_ollama_even_when_gemini_is_configured(mail
     provider = email_service.provider
     monkeypatch.setattr(settings, "llm_provider", "ollama")
     monkeypatch.setattr(settings, "gemini_api_key", "test-key-present")
-    local = Mock(return_value="SUBJECT: Deadline\nBODY: Please confirm the deadline.")
+    local = Mock(return_value='{"subject":"Deadline","body":"Please confirm the deadline."}')
     cloud = Mock()
     monkeypatch.setattr(provider, "call_ollama", local)
     monkeypatch.setattr(provider, "call_gemini", cloud)
@@ -165,6 +164,7 @@ def test_email_drafting_uses_selected_ollama_even_when_gemini_is_configured(mail
     draft = client.post("/api/email/generate", json=request)
     assert draft.status_code == 200
     assert draft.json()["subject"] == "Deadline"
+    assert local.call_args.kwargs == {"enforce_json": True}
     local.return_value = None
     assert client.post("/api/email/generate", json=request).status_code == 503
     assert client.post("/api/chat", json={"query": "Draft an email to reader@example.org."}).status_code == 503

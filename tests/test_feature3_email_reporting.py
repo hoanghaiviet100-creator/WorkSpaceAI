@@ -25,7 +25,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 import uuid
 
-from fastapi.testclient import TestClient
+from tests.fixture_app import feature_client
 
 from backend.algorithms.email_state_machine import (
     APPROVED,
@@ -45,7 +45,6 @@ from backend.core.schemas import (
     EmailDraftRecord,
     EmailFSMState,
 )
-from backend.main import app
 from backend.repositories.draft_repository import draft_repository
 from backend.services.email_service import email_service
 from backend.services.document_service import DocumentService
@@ -60,7 +59,7 @@ class TestFeature3EmailReporting(unittest.TestCase):
         repository_path.start()
         self.addCleanup(repository_path.stop)
         settings.email_dispatch_mode = "local_mock"
-        self.client = TestClient(app)
+        self.client = feature_client()
         self.test_ws_id = uuid.uuid4()
 
     def test_uploaded_document_survives_mock_send_and_changed_content_is_rejected(self):

@@ -1,0 +1,68 @@
+import { useEffect, useState } from "react";
+import App from "./App";
+import Auth, { type AuthMode } from "./Auth";
+import {
+  clearSession,
+  hasSession,
+  listNotes,
+  signOut,
+  whoAmI,
+  type StoredNote,
+} from "./api";
+
+export type Account = { id: string; name: string; notes: StoredNote[] };
+
+export default function AccountApp() {
+  const [account, setAccount] = useState<Account>();
+  const [loading, setLoading] = useState(hasSession);
+  const [error, setError] = useState("");
+  const [mode, setMode] = useState<AuthMode>("signin");
+  const load = async () => {
+    const user = await whoAmI();
+    const notes = await listNotes();
+    setError("");
+    setAccount({ ...user, notes });
+  };
+  useEffect(() => {
+    const ended = () => {
+      setAccount(undefined);
+      setError("");
+      setMode("signin");
+    };
+    window.addEventListener("workspace-session-ended", ended);
+    if (hasSession())
+      void load()
+        .catch((err) => {
+          if (hasSession()) setError(err.message);
+        })
+        .finally(() => setLoading(false));
+    return () => window.removeEventListener("workspace-session-ended", ended);
+  }, []);
+  const logout = async () => {
+    await signOut();
+    clearSession();
+    setAccount(undefined);
+    setMode("signin");
+    location.hash = "home";
+  };
+  if (loading) return <p role="status">Opening workspace…</p>;
+  if (error)
+    return (
+      <main>
+        <p role="alert">{error}</p>
+        <button onClick={() => location.reload()}>Retry</button>
+      </main>
+    );
+  if (!account)
+    return (
+      <Auth
+        mode={mode}
+        onModeChange={setMode}
+        onClose={() => setMode("signin")}
+        onHome={() => setMode("signin")}
+        onPreview={() => {}}
+        onAuthenticated={load}
+      />
+    );
+  return <App key={account.id} account={account} onLogout={logout} />;
+}

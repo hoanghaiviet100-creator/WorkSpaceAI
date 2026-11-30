@@ -1,6 +1,7 @@
 from datetime import datetime
 import hashlib
 import io
+from uuid import uuid4
 import os
 from pathlib import Path
 import re
@@ -44,7 +45,8 @@ class DocumentService:
       * Identical name, different hash -> Increment version (v1 -> v2) and ingest.
     """
 
-    def __init__(self, repository: Optional[WorkspaceRepository] = None) -> None:
+    def __init__(self, repository: Optional[WorkspaceRepository] = None, save_original=None) -> None:
+        self.save_original = save_original
         self.repository = repository or workspace_repository
 
     def compute_hash(self, content_bytes: bytes) -> str:
@@ -264,6 +266,9 @@ class DocumentService:
         version_id = self.repository.get_next_version_id(clean_name)
         doc_id = clean_name if version_id == "v1" else f"{clean_name}_{version_id}"
 
+        if self.save_original is not None:
+            doc_id = str(uuid4())
+
         # Extract pages
         if lower.endswith(".pdf"):
             pages = self.parse_pdf_pages(clean_name, content_bytes)
@@ -278,13 +283,10 @@ class DocumentService:
             metadata = self.repository.documents[doc_id]
             metadata.version_id = version_id
             metadata.file_hash = file_hash
-            try:
-                UPLOAD_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-                safe_name = os.path.basename(doc_id)
-                if safe_name:
-                    (UPLOAD_CACHE_DIR / safe_name).write_bytes(content_bytes)
-            except Exception:
-                pass
+            for chunk in self.repository.get_document_chunks(doc_id):
+                chunk.doc_version = version_id
+                chunk.doc_hash = file_hash
+            self._save_original(doc_id, content_bytes)
             return {
                 "status": "INGESTED",
                 "message": f"Đã nạp thành công '{clean_name}' (phiên bản {version_id}, {added_count} dòng công việc).",
@@ -327,13 +329,7 @@ class DocumentService:
 
         self.repository.add_document(metadata, all_chunks)
 
-        try:
-            UPLOAD_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            safe_name = os.path.basename(doc_id)
-            if safe_name:
-                (UPLOAD_CACHE_DIR / safe_name).write_bytes(content_bytes)
-        except Exception:
-            pass
+        self._save_original(doc_id, content_bytes)
 
         return {
             "status": "INGESTED",
@@ -341,6 +337,13 @@ class DocumentService:
             "document": metadata,
             "chunks_count": len(all_chunks),
         }
+
+    def _save_original(self, doc_id, content):
+        if self.save_original is not None:
+            self.save_original(doc_id, content)
+            return
+        UPLOAD_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        (UPLOAD_CACHE_DIR / os.path.basename(doc_id)).write_bytes(content)
 
     def get_document_page(self, doc_id: str, page_number: int) -> Optional[Dict[str, Any]]:
         """Retrieves page text and metadata for a specific document page."""
@@ -372,6 +375,8 @@ class DocumentService:
 
     def set_selected_documents(self, doc_ids: List[str]) -> None:
         """Updates the list of active/selected document IDs."""
+        if self.save_original is not None and any(key not in self.repository.documents for key in doc_ids):
+            raise KeyError("Source not found in this workspace.")
         self.repository.set_selected_documents(doc_ids)
 
     def get_selected_doc_ids(self) -> List[str]:

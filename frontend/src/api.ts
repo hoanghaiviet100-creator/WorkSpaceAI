@@ -44,6 +44,45 @@ export class ApiError extends Error {
     super(message);
   }
 }
+const tokenKey = "wai-session";
+let token =
+  typeof window === "undefined"
+    ? null
+    : (sessionStorage.getItem(tokenKey) ?? localStorage.getItem(tokenKey));
+export const hasSession = () => !!token;
+export function clearSession() {
+  if (localStorage.getItem(tokenKey) === token)
+    localStorage.removeItem(tokenKey);
+  sessionStorage.removeItem(tokenKey);
+  token = null;
+}
+export async function authenticate(
+  mode: "signin" | "signup",
+  fields: { email: string; password: string; name: string; remember: boolean },
+) {
+  const result = await request<{ token: string }>(
+    mode === "signup" ? "/auth/register" : "/auth/login",
+    json(fields),
+  );
+  clearSession();
+  token = result.token;
+  (fields.remember ? localStorage : sessionStorage).setItem(tokenKey, token);
+}
+export const signOut = () => request("/auth/logout", json({}));
+export const whoAmI = () => request<{ id: string; name: string }>("/auth/me");
+export type StoredNote = { note: Workspace; revision: number };
+export const listNotes = () => request<StoredNote[]>("/workspaces");
+export const createNote = (note: Workspace) =>
+  request<{ revision: number }>("/workspaces", json(note));
+export const saveNote = (note: Workspace, revision: number) =>
+  request<{ revision: number }>(
+    `/workspace?revision=${revision}`,
+    { ...json(note), method: "PUT" },
+    note.id,
+  );
+export const removeNote = (id: string, revision: number) =>
+  request(`/workspace?revision=${revision}`, { method: "DELETE" }, id);
+
 async function request<T>(
   path: string,
   options: RequestInit = {},
@@ -56,6 +95,8 @@ async function request<T>(
   );
   try {
     const headers = new Headers(options.headers);
+    const requestToken = token;
+    if (requestToken) headers.set("Authorization", `Bearer ${requestToken}`);
     if (workspaceId) headers.set("X-Workspace-ID", workspaceId);
     const response = await fetch(`${apiConfig.base}${path}`, {
       ...options,
@@ -64,6 +105,15 @@ async function request<T>(
     });
     const data = await response.json().catch(() => null);
     if (!response.ok) {
+      if (
+        response.status === 401 &&
+        requestToken &&
+        requestToken === token &&
+        !path.startsWith("/auth/login")
+      ) {
+        clearSession();
+        window.dispatchEvent(new Event("workspace-session-ended"));
+      }
       const detail =
         typeof data?.detail === "string"
           ? data.detail

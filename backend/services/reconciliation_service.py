@@ -196,6 +196,14 @@ class ReconciliationService:
             "reconciliation_report": report,
         }
 
+    def reconcile_notebook(self, note: dict, reference_date: date) -> Dict[str, Any]:
+        requirements = [RequirementItem.model_validate(row) for row in note.get("requirements", [])]
+        tasks = [TaskRecord(task_id=row["id"], title=row["title"], mapped_req_id=row.get("mappedReqId"),
+                            status=row.get("status", "TODO"), owner=row.get("owner"),
+                            logged_deadline=row.get("due") or None, completion_pct=row.get("completionPct", 0),
+                            source_ref=row.get("sourceRef", "")) for row in note.get("tasks", [])]
+        return self.reconcile(reference_date, requirements, tasks)
+
     def extract_requirements(
         self, doc_ids: Optional[List[str]] = None
     ) -> List[RequirementItem]:
