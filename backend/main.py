@@ -1,4 +1,5 @@
 from pathlib import Path
+import sqlite3
 import sys
 
 # Ensure project root directory is in sys.path
@@ -6,13 +7,14 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from backend.api.request_limits import RequestSizeLimit
 from backend.api.identity import router as identity_router
 from backend.api.chat_routes import handle_user_request, router as chat_router
 from backend.api.document_routes import router as document_router
 from backend.api.email_routes import approve_email, router as email_router
 from backend.api.runtime_routes import router as runtime_router
+from backend.repositories.account_repository import catalog
 from backend.repositories.workspace_repository import workspace_repository
 
 
@@ -26,6 +28,17 @@ app.include_router(chat_router)
 app.include_router(email_router)
 app.include_router(document_router)
 app.include_router(runtime_router)
+
+
+@app.get("/api/health", include_in_schema=False)
+def storage_readiness() -> dict[str, str]:
+    """Check the workspace catalog independently of the selected AI provider."""
+    try:
+        with catalog() as db:
+            db.execute("SELECT id FROM owned_workspaces LIMIT 1").fetchone()
+    except (OSError, sqlite3.Error, RuntimeError) as exc:
+        raise HTTPException(503, "Workspace storage is unavailable.") from exc
+    return {"status": "ready"}
 
 
 def seed_demo_workspace() -> None:

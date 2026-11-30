@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from backend.core.config import settings
 from backend.main import app
+from backend.providers.embedding_provider import embedding_provider
 from backend.repositories.account_repository import catalog
 
 
@@ -116,3 +117,33 @@ def test_upload_limits_rollback_and_csv_version(client):
     changed = upload(client, headers, b"title,owner\nReview,Alice\n", "tasks.csv")
     page = client.get(f"/api/documents/{changed['doc_id']}/pages/1", headers=headers).json()
     assert (page["doc_hash"], page["doc_version"]) == (changed["file_hash"], "v2")
+
+
+def test_search_snapshot_reuses_embeddings_until_workspace_changes(client, monkeypatch):
+    a = workspace(client, account(client, "first-search@example.org"))
+    b = workspace(client, account(client, "second-search@example.org"))
+    first = upload(client, a, b"The lab meets Monday.")
+    second = upload(client, b, b"The lab meets Tuesday.")
+    passage_batches = []
+    encode = embedding_provider.embed_passages
+
+    def record_passages(texts):
+        passage_batches.append(texts)
+        return encode(texts)
+
+    monkeypatch.setattr(embedding_provider, "embed_passages", record_passages)
+
+    def ask(headers, doc):
+        response = client.post("/api/chat", headers=headers, json={
+            "query": "When does the lab meet?", "selected_doc_ids": [doc["doc_id"]],
+        })
+        assert response.is_success, response.text
+
+    ask(a, first)
+    ask(a, first)
+    ask(b, second)
+    assert passage_batches == [["The lab meets Monday."], ["The lab meets Tuesday."]]
+    assert client.delete(f"/api/documents/{first['doc_id']}", headers=a).is_success
+    updated = upload(client, a, b"The lab meets Wednesday.")
+    ask(a, updated)
+    assert passage_batches[-1] == ["The lab meets Wednesday."]
