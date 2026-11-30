@@ -7,10 +7,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from email.mime.application import MIMEApplication
 from email.mime.base import MIMEBase
 from email import encoders
-import os, mimetypes, zipfile, io
+import hashlib
+import mimetypes
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 import re
@@ -49,76 +49,36 @@ from backend.core.schemas import (
 from backend.providers.llm_provider import LLMProvider, llm_provider
 from backend.repositories.draft_repository import DraftRepository, draft_repository
 from backend.repositories.workspace_repository import WorkspaceRepository, workspace_repository
+from backend.services.document_service import UPLOAD_CACHE_DIR
 
 
-def _attach_files_to_msg(msg: MIMEMultipart, attachments: List[str]) -> None:
-    """Helper to attach local files, directories, or workspace documents (by doc_id) into a MIMEMultipart message."""
-    import tempfile
-    from pathlib import Path
-
-    upload_cache_dir = Path(tempfile.gettempdir()) / "workspaceai_uploads"
-
-    for att_path in attachments:
-        if not att_path:
-            continue
-        if not os.path.exists(att_path):
-            # Resolve workspace document by doc_id when selected from UI
-            safe_name = os.path.basename(att_path)
-            cached_file = upload_cache_dir / safe_name if safe_name else None
-            doc_meta = workspace_repository.documents.get(att_path)
-            if cached_file and cached_file.exists():
-                ctype, encoding = mimetypes.guess_type(str(cached_file))
-                if ctype is None or encoding is not None:
-                    ctype = "application/octet-stream"
-                maintype, subtype = ctype.split("/", 1)
-                part = MIMEBase(maintype, subtype)
-                part.set_payload(cached_file.read_bytes())
-                encoders.encode_base64(part)
-                filename = doc_meta.doc_name if doc_meta else safe_name
-                part.add_header("Content-Disposition", "attachment", filename=filename)
-                msg.attach(part)
-            elif doc_meta is not None:
-                doc_chunks = [c for c in workspace_repository.chunks if c.doc_id == att_path]
-                text_body = "\n\n".join(c.text for c in doc_chunks if c.text)
-                if not text_body and doc_meta.file_type == "csv":
-                    task_lines = [
-                        f"{t.task_id}: {t.title} ({t.assignee}, {t.status}, {t.deadline})"
-                        for t in workspace_repository.tasks
-                    ]
-                    text_body = "\n".join(task_lines)
-                if text_body:
-                    part = MIMEText(text_body, "plain", "utf-8")
-                    base_name = doc_meta.doc_name or safe_name
-                    attach_name = base_name if base_name.lower().endswith((".txt", ".md", ".csv")) else f"{base_name}.txt"
-                    part.add_header("Content-Disposition", "attachment", filename=attach_name)
-                    msg.attach(part)
-            continue
-        if os.path.isdir(att_path):
-            zip_buffer = io.BytesIO()
-            dir_name = os.path.basename(os.path.normpath(att_path)) or "folder"
-            with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-                for root, _, files in os.walk(att_path):
-                    for f in files:
-                        full_path = os.path.join(root, f)
-                        rel_path = os.path.relpath(full_path, att_path)
-                        zf.write(full_path, rel_path)
-            zip_buffer.seek(0)
-            part = MIMEApplication(zip_buffer.read(), Name=f"{dir_name}.zip")
-            part.add_header("Content-Disposition", "attachment", filename=f"{dir_name}.zip")
-            msg.attach(part)
-        else:
-            ctype, encoding = mimetypes.guess_type(att_path)
-            if ctype is None or encoding is not None:
-                ctype = "application/octet-stream"
-            maintype, subtype = ctype.split("/", 1)
-            with open(att_path, "rb") as f:
-                file_content = f.read()
-            part = MIMEBase(maintype, subtype)
-            part.set_payload(file_content)
-            encoders.encode_base64(part)
-            filename = os.path.basename(att_path)
-            part.add_header("Content-Disposition", "attachment", filename=filename)
-            msg.attach(part)
+def _attach_files_to_msg(
+    msg: MIMEMultipart, attachments: List[str], repository: WorkspaceRepository
+) -> None:
+    """Attach original uploads after checking their registered identity and digest."""
+    remaining = 25 * 1024 * 1024
+    cache_dir = UPLOAD_CACHE_DIR.resolve()
+    for doc_id in attachments:
+        metadata = repository.documents.get(doc_id)
+        if metadata is None or not re.fullmatch(r"[^/\\:\x00-\x1f]+", doc_id) or doc_id in (".", ".."):
+            raise ValueError("Tệp đính kèm không thuộc thư viện tài liệu.")
+        path = cache_dir / doc_id
+        if path.resolve().parent != cache_dir or path.is_symlink() or not path.is_file():
+            raise ValueError("Không tìm thấy bản gốc của tệp đính kèm. Vui lòng tải lại.")
+        with path.open("rb") as stream:
+            content = stream.read(remaining + 1)
+        if len(content) > remaining:
+            raise ValueError("Tổng dung lượng tệp đính kèm vượt quá 25 MiB.")
+        remaining -= len(content)
+        if hashlib.sha256(content).hexdigest() != metadata.file_hash:
+            raise ValueError("Nội dung tệp đã thay đổi. Vui lòng tải lại bản gốc.")
+        mime_type, _ = mimetypes.guess_type(metadata.doc_name)
+        main_type, sub_type = (mime_type or "application/octet-stream").split("/", 1)
+        part = MIMEBase(main_type, sub_type)
+        part.set_payload(content)
+        encoders.encode_base64(part)
+        part.add_header("Content-Disposition", "attachment", filename=metadata.doc_name)
+        msg.attach(part)
 
 
 def send_real_email_via_smtp(
@@ -155,7 +115,7 @@ def send_real_email_via_smtp(
     msg.attach(MIMEText(body_text, "plain", "utf-8"))
 
     if attachments:
-        _attach_files_to_msg(msg, attachments)
+        _attach_files_to_msg(msg, attachments, workspace_repository)
 
     host = settings.smtp_host or "smtp.gmail.com"
     port = int(settings.smtp_port or 587)
@@ -216,9 +176,18 @@ class EmailService:
             recipient = user_req.recipient_email
             if not recipient:
                 extracted = re.findall(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", user_req.query)
-                recipient = extracted[0] if extracted else "an.nguyen@hcmus.edu.vn"
+                if not extracted:
+                    return {
+                        "route": RouteType.CLARIFICATION_FLOW,
+                        "status": "AWAITING_CLARIFICATION",
+                        "message": "Vui lòng bổ sung địa chỉ email của người nhận.",
+                        "missing_slots": ["recipient_email"],
+                    }
+                recipient = extracted[0]
 
-            retrieved = self.workspace_repo.search(user_req.query, top_k=2)
+            retrieved = self.workspace_repo.search(
+                user_req.query, top_k=2, selected_doc_ids=user_req.selected_doc_ids
+            )
             found_citations = [f"{c.doc_name} (Page {c.page_number})" for c in retrieved]
 
             gen_subject, gen_body = self.provider.generate_email_draft(
@@ -228,7 +197,7 @@ class EmailService:
             )
 
             draft_payload = EmailDraftPayload(
-                draft_id="draft_001",
+                draft_id=str(uuid.uuid4()),
                 recipient_email=recipient,
                 subject=gen_subject,
                 body=gen_body,
@@ -394,19 +363,15 @@ class EmailService:
             body=body,
         )
 
+        msg = MIMEMultipart()
+        if attachments:
+            _attach_files_to_msg(msg, attachments, self.workspace_repo)
+
         # 1. Mock Send Mode
         if settings.email_dispatch_mode != "gmail_real":
             ts_str = self._set_draft_state(stored, EmailFSMState.SENT)
             self.draft_repo.save(stored)
 
-            # Auto-cleanup temporary attachment files from disk upon successful transmission
-            if attachments:
-                for att_path in attachments:
-                    try:
-                        if att_path and os.path.exists(att_path):
-                            os.remove(att_path)
-                    except Exception:
-                        pass
             return {
                 "status": EmailFSMState.SENT.value,
                 "fsm_state": EmailFSMState.SENT.value,
@@ -433,16 +398,10 @@ class EmailService:
         norm_r = _normalize_recipients(recipients)
         to_addrs = [r.strip() for r in norm_r.split(",") if r.strip()]
 
-        msg = MIMEMultipart()
         msg["From"] = sender
         msg["To"] = ", ".join(to_addrs)
         msg["Subject"] = subject
         msg.attach(MIMEText(body, "plain", "utf-8"))
-
-        # Attach files/folders/images if any (folders are zipped in‑memory)
-        if attachments:
-            _attach_files_to_msg(msg, attachments)
-
 
         host = settings.smtp_host or "smtp.gmail.com"
         port = int(settings.smtp_port or 587)
@@ -464,14 +423,6 @@ class EmailService:
             ts_str = self._set_draft_state(stored, EmailFSMState.SENT)
             self.draft_repo.save(stored)
 
-            # Auto-cleanup temporary attachment files from disk upon successful transmission
-            if attachments:
-                for att_path in attachments:
-                    try:
-                        if att_path and os.path.exists(att_path):
-                            os.remove(att_path)
-                    except Exception:
-                        pass
             return {
                 "status": EmailFSMState.SENT.value,
                 "fsm_state": EmailFSMState.SENT.value,
