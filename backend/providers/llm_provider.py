@@ -333,7 +333,7 @@ class LLMProvider:
             "options": {
                 "num_ctx": settings.ollama_num_ctx,
                 "num_predict": settings.ollama_num_predict,
-                "temperature": 0.1,
+                "temperature": 0.0,
                 "top_p": 0.85,
                 "repeat_penalty": 1.1,
             },
@@ -521,7 +521,14 @@ class LLMProvider:
             end_l = _safe_int(cit.get("line_end"), matched_chunk.end_line or start_l)
             if end_l < start_l:
                 end_l = start_l
-            excerpt = str(cit.get("excerpt") or "").strip()
+            raw_excerpt = str(
+                cit.get("excerpt")
+                or cit.get("evidence_quote")
+                or cit.get("quote")
+                or ""
+            ).strip()
+            # Strip synthetic [Dòng K] line labels injected by format_chunk_for_llm
+            excerpt = re.sub(r"\[Dòng\s+\d+\]\s*", "", raw_excerpt).strip()
             claim_stmt = str(cit.get("claim") or cit.get("statement") or answer_text).strip()
             section_val = str(cit.get("section") or "").strip() or None
 

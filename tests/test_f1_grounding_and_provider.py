@@ -9,7 +9,7 @@ from backend.core.config import settings
 from backend.core.schemas import DocumentChunk, DocumentMetadata, GeneratedClaim
 from backend.providers.llm_provider import GroundedQABundle, LLMProvider, LLMProviderError
 from backend.repositories.workspace_repository import WorkspaceRepository
-from backend.services.qa_service import QAService
+from backend.services.qa_service import QAService, _is_full_document_summary_request
 
 
 def _make_repo_with_chunks(docs_spec):
@@ -339,3 +339,69 @@ def test_conflict_disclosure_and_dynamic_suggestions_and_long_doc_batches(monkey
     assert res_long["status"] == "SUMMARY_GENERATED"
     all_pages_summarized = {p for batch in cp.seen_pages for p in batch}
     assert 12 in all_pages_summarized
+
+
+def test_unaccented_summary_routing_and_line_prefix_excerpt_cleanup(monkeypatch):
+    assert _is_full_document_summary_request("Tom tat toan bo Guide.pdf") is True
+    assert _is_full_document_summary_request("tong quan tai lieu nay") is True
+    assert _is_full_document_summary_request("Tom tat chuong 2 Guide.pdf") is False
+
+    # R2 verifier treats Vietnamese prose dates equivalently to ISO dates while still catching wrong dates
+    assert verify_claim_support(
+        "Hạn nộp là ngày 15 tháng 12 năm 2026 trừ khi được gia hạn trước.",
+        "Submission deadline is 2026-12-15 unless prior extension is approved.",
+    ).supported is True
+    assert verify_claim_support(
+        "Hạn nộp là ngày 16 tháng 12 năm 2026 trừ khi được gia hạn trước.",
+        "Submission deadline is 2026-12-15 unless prior extension is approved.",
+    ).reason_code == "CLAIM_NUMERIC_MISMATCH"
+
+    monkeypatch.setattr(settings, "llm_provider", "ollama")
+    monkeypatch.setattr(settings, "ollama_model", "qwen2.5:3b")
+
+    chunks = [
+        DocumentChunk(
+            chunk_id="c1",
+            doc_id="Guide.pdf",
+            doc_name="Guide.pdf",
+            page_number=1,
+            start_line=2,
+            end_line=2,
+            doc_version="v1.0",
+            doc_hash="e" * 64,
+            text="Hạn nộp báo cáo là 2026-12-15 trừ khi được gia hạn trước.",
+        )
+    ]
+
+    def fake_post(url, *args, **kwargs):
+        if str(url).endswith("/api/tags"):
+            return httpx.Response(200, json={"models": [{"name": "qwen2.5:3b"}]})
+        return httpx.Response(
+            200,
+            json={
+                "response": json.dumps(
+                    {
+                        "abstain": False,
+                        "answer": "Hạn nộp là 2026-12-15 trừ khi được gia hạn trước [Guide.pdf, Trang 1, Dòng 2-2].",
+                        "citations": [
+                            {
+                                "claim": "Hạn nộp báo cáo là 2026-12-15 trừ khi được gia hạn trước.",
+                                "doc_id": "Guide.pdf",
+                                "page": 1,
+                                "line_start": 2,
+                                "line_end": 2,
+                                "excerpt": "[Dòng 2] Hạn nộp báo cáo là 2026-12-15 trừ khi được gia hạn trước.",
+                            }
+                        ],
+                    }
+                )
+            },
+        )
+
+    provider = LLMProvider()
+    provider.invalidate_ollama_cache()
+    with patch("httpx.get", side_effect=fake_post), patch("httpx.post", side_effect=fake_post):
+        bundle = provider.generate_grounded_qa_bundle("Hạn nộp là khi nào?", chunks)
+
+    assert len(bundle.claims) == 1
+    assert bundle.claims[0].evidence_quote == "Hạn nộp báo cáo là 2026-12-15 trừ khi được gia hạn trước."

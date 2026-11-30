@@ -8,6 +8,7 @@ import pytest
 
 from backend.api.f2_study_routes import (
     StudyRuntimeContext,
+    default_provider_factory,
     get_study_store,
     resolve_study_context,
     router as study_router,
@@ -499,3 +500,43 @@ def test_main_app_auth_multi_workspace_isolation_and_sqlite_restart_persistence(
     bob_doc_id = doc_bob["doc_id"]
     assert restarted_client.get("/api/study/sets", headers=bob).json()["sets"] == []
     assert bob_doc_id != doc_alice["doc_id"] or True
+
+
+def test_ollama_study_provider_resolves_effective_model_and_custom_runtime_options(monkeypatch):
+    from backend.providers.llm_provider import llm_provider
+
+    monkeypatch.setattr(settings, "llm_provider", "ollama")
+    monkeypatch.setattr(settings, "ollama_model", "qwen3.5:9b")
+    monkeypatch.setattr(settings, "ollama_num_ctx", 3072)
+    monkeypatch.setattr(settings, "ollama_keep_alive", "30m")
+    monkeypatch.setattr(llm_provider, "get_effective_ollama_model", lambda: "qwen2.5:3b")
+
+    provider, provider_name, fallback = default_provider_factory("quiz", "learning")
+    assert provider_name == "ollama"
+    assert fallback is False
+    assert isinstance(provider.adapter, OllamaStudyProvider)
+    assert provider.adapter.model == "qwen2.5:3b"
+    assert provider.adapter.timeout_seconds == 180.0
+    assert provider.adapter.num_ctx == 6144
+    assert provider.adapter.keep_alive == "30m"
+
+    seen_reqs = []
+
+    def handler(request):
+        seen_reqs.append(request)
+        body = json.loads(request.content)
+        assert body["model"] == "qwen2.5:3b"
+        assert body["keep_alive"] == "30m"
+        assert body["options"]["num_ctx"] == 3072
+        assert request.extensions["timeout"]["read"] == 180.0
+        return httpx.Response(200, json={"done": True, "response": "{}"})
+
+    custom = OllamaStudyProvider(
+        model="qwen2.5:3b",
+        transport=httpx.MockTransport(handler),
+        timeout_seconds=180.0,
+        num_ctx=3072,
+        keep_alive="30m",
+    )
+    assert custom.generate_from_prompt("ping") == "{}"
+    assert len(seen_reqs) == 1

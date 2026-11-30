@@ -394,7 +394,12 @@ _NUM_WITH_UNIT = re.compile(
 )
 _STANDALONE_RANGE = re.compile(r"(?:(?<=^)|(?<=[\s(\[:,;]))(-?\d+(?:[.,]\d+)?)\s*[–-]\s*(-?\d+(?:[.,]\d+)?)(?![A-Za-z_])")
 _STANDALONE_NUM = re.compile(r"(?:(?<=^)|(?<=[\s(\[:,;]))(-?\d+(?:[.,]\d+)?)(?![A-Za-z_])")
-_DATE_RE = re.compile(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})\b|\b(\d{4})[/-](\d{1,2})[/-](\d{1,2})\b")
+_DATE_RE = re.compile(
+    r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})\b"
+    r"|\b(\d{4})[/-](\d{1,2})[/-](\d{1,2})\b"
+    r"|\b(?:ngày\s+)?(\d{1,2})\s+tháng\s+(\d{1,2})(?:\s*,?\s*năm\s+|\s+)(\d{2,4})\b",
+    re.IGNORECASE,
+)
 
 _NEGATION_RE = re.compile(
     r"\b(?:"
@@ -472,6 +477,11 @@ def _extract_dates(text: str) -> set[Tuple[str, str, str]]:
             out.add((str(y), str(mo), str(d)))
         elif m.group(4):
             y, mo, d = int(m.group(4)), int(m.group(5)), int(m.group(6))
+            out.add((str(y), str(mo), str(d)))
+        elif m.group(7):
+            d, mo, y = int(m.group(7)), int(m.group(8)), int(m.group(9))
+            if y < 100:
+                y += 2000
             out.add((str(y), str(mo), str(d)))
     return out
 

@@ -151,9 +151,13 @@ def default_provider_factory(
     """
     mode = llm_provider.active_provider_mode()
     if mode == "ollama":
+        effective_model = llm_provider.get_effective_ollama_model()
         adapter = OllamaStudyProvider(
             base_url=settings.ollama_base_url,
-            model=settings.ollama_model,
+            model=effective_model,
+            timeout_seconds=180.0,
+            num_ctx=max(settings.ollama_num_ctx, 6144),
+            keep_alive=settings.ollama_keep_alive,
         )
         return SourceContentProvider(adapter, study_format, style=style), "ollama", False
     if mode == "gemini":

@@ -1,4 +1,5 @@
 import re
+import unicodedata
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from backend.algorithms.citation_verifier import (
     CitationClaim,
@@ -278,29 +279,37 @@ def resolve_summary_target(
     return None
 
 
+def _fold_vi_ascii(text: str) -> str:
+    """Fold Vietnamese diacritics to lowercase ASCII for accent-insensitive routing."""
+    decomposed = unicodedata.normalize("NFD", text.replace("đ", "d").replace("Đ", "D"))
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return re.sub(r"\s+", " ", stripped.lower()).strip()
+
+
 def _is_full_document_summary_request(query: str) -> bool:
     """
     Distinguishes full-document summary requests from chapter/section summaries
     or specific questions mentioning words like 'summary' or 'overview'.
+    Handles both accented and unaccented Vietnamese plus English phrasing.
     """
-    q_lower = query.lower().strip()
-    summary_keywords = [
-        "tóm tắt", "summarize", "tổng quan", "tóm lược", "summary", "review file", "overview",
-        "nói về gì", "về cái gì", "về điều gì", "nội dung gì", "nội dung chính", "nội dung của file",
-        "nội dung của tài liệu", "tài liệu này nói gì", "file này có gì", "file này viết gì",
-        "chủ đề là gì", "chủ đề của file", "giới thiệu về file", "khái quát",
+    q_folded = _fold_vi_ascii(query)
+    summary_keywords = (
+        "tom tat", "summarize", "tong quan", "tom luoc", "summary", "review file", "overview",
+        "noi ve gi", "ve cai gi", "ve dieu gi", "noi dung gi", "noi dung chinh", "noi dung cua file",
+        "noi dung cua tai lieu", "tai lieu nay noi gi", "file nay co gi", "file nay viet gi",
+        "chu de la gi", "chu de cua file", "gioi thieu ve file", "khai quat",
         "what is this file about", "what is this document about", "what does this file say",
-    ]
-    if not any(w in q_lower for w in summary_keywords):
+    )
+    if not any(w in q_folded for w in summary_keywords):
         return False
 
     # Section / chapter / page scoped summaries stay in targeted retrieval QA
-    scoped_section_patterns = [
-        r"\b(?:chương|phần|mục|chapter|section|part|trang|page)\s+\w+",
-        r"\btrong\s+(?:summary|tổng\s+quan)\b",
-        r"\b(?:so\s+sánh|compare)\b",
-    ]
-    if any(re.search(pat, q_lower) for pat in scoped_section_patterns):
+    scoped_section_patterns = (
+        r"\b(?:chuong|phan|muc|chapter|section|part|trang|page)\s+\w+",
+        r"\btrong\s+(?:summary|tong\s+quan)\b",
+        r"\b(?:so\s+sanh|compare)\b",
+    )
+    if any(re.search(pat, q_folded) for pat in scoped_section_patterns):
         return False
 
     return True
