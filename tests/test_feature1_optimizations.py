@@ -221,3 +221,82 @@ def test_real_cached_fastembed_multilingual_e5_small_if_present(monkeypatch):
         ]
     )
     assert float(np.dot(q, passages[0])) > float(np.dot(q, passages[1]))
+
+
+def test_delete_document_cleans_chunk_embeddings_and_caches():
+    def fake_embed(texts):
+        return np.ones((len(texts), 4), dtype=np.float32)
+
+    repo = WorkspaceRepository(embed_fn=fake_embed)
+    for name in ("DocA.txt", "DocB.txt"):
+        repo.ingest_text_document(
+            doc_id=name,
+            doc_name=name,
+            pages=[(1, f"Content belonging strictly to {name}")],
+        )
+
+    hits = repo.search("DocA", top_k=2, selected_doc_ids=["DocA.txt"])
+    assert len(hits) == 1
+    assert len(repo._chunk_embeddings) >= 1
+    lookup_before = repo.build_page_lookup()
+    assert ("DocA.txt", 1) in lookup_before
+
+    assert repo.delete_document("DocA.txt") is True
+    assert all("DocA.txt" not in cid for cid in repo._chunk_embeddings)
+    lookup_after = repo.build_page_lookup()
+    assert ("DocA.txt", 1) not in lookup_after
+    assert ("DocB.txt", 1) in lookup_after
+
+
+def test_embedding_provider_micro_batches_large_inputs(monkeypatch):
+    batch_sizes = []
+
+    class _FakeBatchedModel:
+        def embed(self, texts):
+            batch_sizes.append(len(texts))
+            return [np.ones(4, dtype=np.float32) for _ in texts]
+
+    provider = EmbeddingProvider()
+    monkeypatch.setattr(settings, "embedding_backend", "auto")
+    monkeypatch.setattr(
+        provider,
+        "_try_load_fastembed",
+        lambda: setattr(provider, "_fastembed_model", _FakeBatchedModel()) or True,
+    )
+
+    vecs = provider.embed_passages([f"Passage {i}" for i in range(40)])
+    assert vecs.shape == (40, 4)
+    assert max(batch_sizes) <= 16
+    assert sum(batch_sizes) == 40
+
+
+def test_qa_service_enforces_tau_rel_with_score_floor(monkeypatch):
+    from backend.services.qa_service import QAService
+    from backend.providers.llm_provider import LLMProvider
+
+    class _FloorEmbed:
+        score_floor = 0.70
+
+        def embed_queries(self, texts):
+            return np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+
+        def embed_passages(self, texts):
+            # Raw cosine 0.77 -> calibrated (0.77 - 0.70)/0.30 = 0.2333 (< 0.35 tau_rel)
+            return np.array([[0.77, 0.638, 0.0, 0.0] for _ in texts], dtype=np.float32)
+
+        def __call__(self, texts):
+            return self.embed_passages(texts)
+
+    repo = WorkspaceRepository(embed_fn=_FloorEmbed())
+    repo.ingest_text_document(
+        doc_id="Brief.pdf",
+        doc_name="Brief.pdf",
+        pages=[(1, "Submission Package contains engineering report.")],
+    )
+    llm = LLMProvider()
+    monkeypatch.setattr(settings, "llm_provider", "mock")
+    monkeypatch.setattr(settings, "dense_tau_rel", 0.35)
+    qa = QAService(repository=repo, provider=llm)
+
+    res = qa.answer_question("Unrelated sourdough recipe", selected_doc_ids=["Brief.pdf"])
+    assert res["status"] == "ABSTAINED_INSUFFICIENT_EVIDENCE"

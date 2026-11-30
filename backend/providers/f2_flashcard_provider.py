@@ -61,7 +61,7 @@ def build_flashcard_prompt(
 
 class OllamaFlashcardProvider(OllamaStudyProvider):
     def __init__(
-        self, base_url: str = "http://localhost:11434", model: str = "qwen2.5:7b",
+        self, base_url: str = "http://localhost:11434", model: str = "qwen3.5:9b",
         *, transport: httpx.BaseTransport | None = None,
         max_back_words: int = DEFAULT_MAX_BACK_WORDS,
     ):

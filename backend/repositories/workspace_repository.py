@@ -1,11 +1,24 @@
+from collections import OrderedDict
 import csv
 from datetime import datetime
 import hashlib
 import io
 import re
+import threading
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from rank_bm25 import BM25Okapi
 from backend.core.schemas import DocumentChunk, DocumentMetadata
+
+
+def _is_toc_text(text: str) -> bool:
+    """Detects whether a chunk represents a Table of Contents / List of Figures."""
+    c_text_lower = text.lower()
+    return bool(
+        re.search(r"(\.\s*){4,}\s*\d+", text)
+        or "list of figures" in c_text_lower
+        or "table of contents" in c_text_lower
+        or ("mục lục" in c_text_lower and re.search(r"\d+$", text.strip()))
+    )
 
 
 def tokenize_vietnamese_english(text: str) -> List[str]:
@@ -32,6 +45,8 @@ class WorkspaceRepository:
     and selected_doc_ids filtering.
     """
 
+    MAX_QUERY_EMBED_CACHE = 256
+
     def __init__(
         self,
         embed_fn: Optional[Callable[[List[str]], Any]] = None,
@@ -39,26 +54,50 @@ class WorkspaceRepository:
         self.chunks: List[DocumentChunk] = []
         self.documents: Dict[str, DocumentMetadata] = {}
         self._bm25: Optional[BM25Okapi] = None
+        self._bm25_nd: Dict[str, int] = {}
+        self._chunk_is_toc: List[bool] = []
+        self._chunk_id_to_idx: Dict[str, int] = {}
         self._embed_fn: Optional[Callable[[List[str]], Any]] = embed_fn
         self.dense_available: bool = embed_fn is not None
         self._chunk_embeddings: Dict[str, Any] = {}
+        self._query_embeddings: "OrderedDict[str, Any]" = OrderedDict()
+        self._emb_matrix: Optional[Any] = None
+        self._emb_norms: Optional[Any] = None
+        self._emb_matrix_count: int = -1
+        self._page_lookup_cache: Optional[Dict[Tuple[str, int], Dict[str, Any]]] = None
+        self._page_lookup_chunk_count: int = -1
+        self._lock = threading.RLock()
+
+    def _invalidate_caches(self) -> None:
+        """Clears derived retrieval and lookup caches on repository mutations."""
+        self._page_lookup_cache = None
+        self._page_lookup_chunk_count = -1
+        self._emb_matrix = None
+        self._emb_norms = None
+        self._emb_matrix_count = -1
 
     def set_embed_fn(self, embed_fn: Optional[Callable[[List[str]], Any]]) -> None:
         """Sets or updates the dense embedding function and updates dense availability status."""
-        self._embed_fn = embed_fn
-        self.dense_available = embed_fn is not None
-        self._chunk_embeddings = {}
+        with self._lock:
+            self._embed_fn = embed_fn
+            self.dense_available = embed_fn is not None
+            self._chunk_embeddings = {}
+            self._query_embeddings = OrderedDict()
+            self._emb_matrix = None
+            self._emb_norms = None
+            self._emb_matrix_count = -1
 
     def add_document(self, metadata: DocumentMetadata, chunks: List[DocumentChunk]) -> int:
-        """Stores a new document and its chunks in the repository, then rebuilds the index."""
+        """Stores a new document and its chunks in the repository, then updates the index incrementally."""
         self.documents[metadata.doc_id] = metadata
         self.chunks.extend(chunks)
-        self._rebuild_index()
+        self._invalidate_caches()
+        self._append_bm25_chunks(chunks)
         return len(chunks)
 
     def delete_document(self, doc_id: str) -> bool:
         """
-        Removes a document and all its chunks from the repository.
+        Removes a document, its chunks, and its cached chunk embeddings from the repository.
         Returns True if removed, False if doc_id was not found.
         """
         target_id = None
@@ -74,14 +113,20 @@ class WorkspaceRepository:
                 return False
             target_id = doc_id
 
-        if target_id in self.documents:
-            del self.documents[target_id]
+        with self._lock:
+            if target_id in self.documents:
+                del self.documents[target_id]
 
-        self.chunks = [
-            c for c in self.chunks
-            if c.doc_id != target_id and c.doc_name != target_id
-        ]
-        self._rebuild_index()
+            kept_chunks: List[DocumentChunk] = []
+            for c in self.chunks:
+                if c.doc_id == target_id or c.doc_name == target_id:
+                    self._chunk_embeddings.pop(c.chunk_id, None)
+                else:
+                    kept_chunks.append(c)
+
+            self.chunks = kept_chunks
+            self._invalidate_caches()
+            self._rebuild_index()
         return True
 
     def get_document_by_hash(self, file_hash: str) -> Optional[DocumentMetadata]:
@@ -169,6 +214,7 @@ class WorkspaceRepository:
         for c in self.chunks:
             if c.doc_id == doc.doc_id or c.doc_name == old_name:
                 c.doc_name = new_name.strip()
+        self._invalidate_caches()
         self._rebuild_index()
         return doc
 
@@ -326,7 +372,8 @@ class WorkspaceRepository:
 
         self.documents[doc_id] = metadata
         self.chunks.extend(added_chunks)
-        self._rebuild_index()
+        self._invalidate_caches()
+        self._append_bm25_chunks(added_chunks)
         return len(added_chunks)
 
     def ingest_csv_tasks(self, doc_id: str, doc_name: str, csv_content: str) -> int:
@@ -366,16 +413,59 @@ class WorkspaceRepository:
 
         self.documents[doc_id] = metadata
         self.chunks.extend(added_chunks)
-        self._rebuild_index()
+        self._invalidate_caches()
+        self._append_bm25_chunks(added_chunks)
         return len(added_chunks)
 
     def _rebuild_index(self) -> None:
         """Rebuilds the BM25 lexical index over all indexed chunks with Vietnamese-English tokenizer."""
         if not self.chunks:
             self._bm25 = None
+            self._bm25_nd = {}
+            self._chunk_is_toc = []
+            self._chunk_id_to_idx = {}
             return
         tokenized = [tokenize_vietnamese_english(c.text) for c in self.chunks]
         self._bm25 = BM25Okapi(tokenized)
+        nd: Dict[str, int] = {}
+        for df in self._bm25.doc_freqs:
+            for w in df:
+                nd[w] = nd.get(w, 0) + 1
+        self._bm25_nd = nd
+        self._chunk_is_toc = [_is_toc_text(c.text) for c in self.chunks]
+        self._chunk_id_to_idx = {c.chunk_id: idx for idx, c in enumerate(self.chunks)}
+
+    def _append_bm25_chunks(self, new_chunks: List[DocumentChunk]) -> None:
+        """Incrementally updates the BM25 index when new chunks are appended."""
+        if not new_chunks:
+            if not self.chunks:
+                self._rebuild_index()
+            return
+        if self._bm25 is None or len(self._bm25.doc_freqs) != len(self.chunks) - len(new_chunks):
+            self._rebuild_index()
+            return
+
+        bm25 = self._bm25
+        base_idx = len(self.chunks) - len(new_chunks)
+        total_len = sum(bm25.doc_len)
+        for offset, c in enumerate(new_chunks):
+            doc_tokens = tokenize_vietnamese_english(c.text)
+            bm25.doc_len.append(len(doc_tokens))
+            total_len += len(doc_tokens)
+            frequencies: Dict[str, int] = {}
+            for word in doc_tokens:
+                frequencies[word] = frequencies.get(word, 0) + 1
+            bm25.doc_freqs.append(frequencies)
+            for word in frequencies:
+                self._bm25_nd[word] = self._bm25_nd.get(word, 0) + 1
+            bm25.corpus_size += 1
+            self._chunk_is_toc.append(_is_toc_text(c.text))
+            self._chunk_id_to_idx[c.chunk_id] = base_idx + offset
+
+        bm25.avgdl = total_len / bm25.corpus_size if bm25.corpus_size else 0.0
+        if self._bm25_nd:
+            bm25.idf.clear()
+            bm25._calc_idf(self._bm25_nd)
 
     def search(
         self,
@@ -389,17 +479,21 @@ class WorkspaceRepository:
         - If selected_doc_ids is provided: Searches strictly within those documents.
         - If selected_doc_ids is None: Searches documents marked as is_selected in repository.
         """
-        if not self.chunks:
+        if not self.chunks or top_k <= 0:
             return []
 
-        # 1. Filter eligible candidate chunks based on selected_doc_ids
+        # Ensure BM25 index is aligned with current chunks (handles external direct mutations to self.chunks)
+        if self._bm25 is None or len(self._bm25.doc_freqs) != len(self.chunks):
+            self._rebuild_index()
+
+        # 1. Filter eligible candidate chunks + original indices based on selected_doc_ids
         if selected_doc_ids is not None:
             if len(selected_doc_ids) == 0:
                 # Rule: Empty selection must return empty, do NOT search everything
                 return []
             target_ids = {d.strip().lower() for d in selected_doc_ids}
-            eligible = [
-                c for c in self.chunks
+            eligible_pairs = [
+                (idx, c) for idx, c in enumerate(self.chunks)
                 if c.doc_id.lower() in target_ids or c.doc_name.lower() in target_ids
             ]
         else:
@@ -407,30 +501,42 @@ class WorkspaceRepository:
                 d_id.lower() for d_id, doc in self.documents.items() if doc.is_selected
             }
             if selected_in_repo:
-                eligible = [
-                    c for c in self.chunks
+                eligible_pairs = [
+                    (idx, c) for idx, c in enumerate(self.chunks)
                     if c.doc_id.lower() in selected_in_repo or c.doc_name.lower() in selected_in_repo
                 ]
             else:
-                eligible = self.chunks
+                eligible_pairs = list(enumerate(self.chunks))
 
-        if not eligible:
+        if not eligible_pairs:
             return []
+
+        eligible_indices = [idx for idx, _ in eligible_pairs]
+        eligible = [c for _, c in eligible_pairs]
+        n_eligible = len(eligible)
 
         # 2. Tokenize with enhanced Vietnamese-English tokenizer
         q_tokens = tokenize_vietnamese_english(query)
         if not q_tokens:
             return []
 
-        # If eligible is all chunks, use cached _bm25; otherwise create ad-hoc BM25 over eligible
-        if len(eligible) == len(self.chunks) and self._bm25:
-            bm25_model = self._bm25
+        use_cached_bm25 = (
+            self._bm25 is not None
+            and len(self._bm25.doc_freqs) == len(self.chunks)
+            and len(self._chunk_is_toc) == len(self.chunks)
+        )
+        if use_cached_bm25:
+            if n_eligible == len(self.chunks):
+                bm25_scores = [float(x) for x in self._bm25.get_scores(q_tokens)]
+            else:
+                bm25_scores = [float(x) for x in self._bm25.get_batch_scores(q_tokens, eligible_indices)]
         else:
             tokenized_eligible = [tokenize_vietnamese_english(c.text) for c in eligible]
             bm25_model = BM25Okapi(tokenized_eligible)
+            bm25_scores = [float(x) for x in bm25_model.get_scores(q_tokens)]
 
-        bm25_scores = list(bm25_model.get_scores(q_tokens))
-        max_bm25 = max(bm25_scores) if len(bm25_scores) > 0 and max(bm25_scores) > 0 else 1.0
+        max_bm25_raw = max(bm25_scores) if bm25_scores else 0.0
+        max_bm25 = max_bm25_raw if max_bm25_raw > 0.0 else 1.0
 
         q_set = set(q_tokens)
 
@@ -443,63 +549,85 @@ class WorkspaceRepository:
         }
         content_q_set = {t for t in q_set if t not in STOP_WORDS}
         effective_q_set = content_q_set if content_q_set else q_set
+        q_eff_len = max(1, len(effective_q_set))
 
-        overlap_map = {}
-        for i, c in enumerate(eligible):
-            c_toks = set(tokenize_vietnamese_english(c.text))
-            overlap_map[c.chunk_id] = len(effective_q_set & c_toks) / max(1, len(effective_q_set))
+        if use_cached_bm25:
+            df_list = self._bm25.doc_freqs
+            overlaps = [
+                sum(1 for t in effective_q_set if t in df_list[orig_idx]) / q_eff_len
+                for orig_idx in eligible_indices
+            ]
+        else:
+            overlaps = [
+                len(effective_q_set & set(tokenize_vietnamese_english(c.text))) / q_eff_len
+                for c in eligible
+            ]
 
+        norm_bm25_list = [bm25_scores[i] / max_bm25 for i in range(n_eligible)]
         lexical_scores = [
-            0.6 * (float(bm25_scores[i]) / float(max_bm25)) + 0.4 * overlap_map[eligible[i].chunk_id]
-            for i in range(len(eligible))
+            0.6 * norm_bm25_list[i] + 0.4 * overlaps[i]
+            for i in range(n_eligible)
         ]
 
         # Downweight Table of Contents / List of Figures when user seeks substantive content/explanation
+        q_lower = query.lower()
         query_asks_content = any(
-            w in query.lower()
+            w in q_lower
             for w in ["giải thích", "chi tiết", "nội dung", "như thế nào", "là gì", "yêu cầu", "tính năng", "feature", "explain", "describe", "detail", "how", "what"]
-        ) and not any(w in query.lower() for w in ["mục lục", "table of contents", "danh mục"])
+        ) and not any(w in q_lower for w in ["mục lục", "table of contents", "danh mục"])
 
-        for i, c in enumerate(eligible):
-            c_text_lower = c.text.lower()
-            is_toc = bool(
-                re.search(r"(\.\s*){4,}\s*\d+", c.text)
-                or "list of figures" in c_text_lower
-                or "table of contents" in c_text_lower
-                or ("mục lục" in c_text_lower and re.search(r"\d+$", c.text.strip()))
-            )
-            if is_toc and query_asks_content:
-                bm25_scores[i] *= 0.15
-                lexical_scores[i] *= 0.15
+        if query_asks_content:
+            for i in range(n_eligible):
+                is_toc = (
+                    self._chunk_is_toc[eligible_indices[i]]
+                    if use_cached_bm25
+                    else _is_toc_text(eligible[i].text)
+                )
+                if is_toc:
+                    bm25_scores[i] *= 0.15
+                    lexical_scores[i] *= 0.15
+                    norm_bm25_list[i] *= 0.15
 
         bm25_sorted_indices = sorted(
-            range(len(eligible)),
-            key=lambda i: (float(bm25_scores[i]), lexical_scores[i]),
+            range(n_eligible),
+            key=lambda i: (bm25_scores[i], lexical_scores[i]),
             reverse=True,
         )
-        rank_bm25 = {eligible[idx].chunk_id: r for r, idx in enumerate(bm25_sorted_indices, start=1)}
-        norm_bm25_map = {eligible[i].chunk_id: float(bm25_scores[i]) / float(max_bm25) for i in range(len(eligible))}
+        rank_bm25_pos = [0] * n_eligible
+        for r, idx in enumerate(bm25_sorted_indices, start=1):
+            rank_bm25_pos[idx] = r
 
         # 3. Dense Vector Search (if embed_fn is available)
-        dense_scores_map: Dict[str, float] = {}
-        rank_dense: Dict[str, int] = {}
+        dense_sims: Optional[List[float]] = None
+        rank_dense_pos: Optional[List[int]] = None
 
         if self.dense_available and callable(self._embed_fn):
             try:
-                if not hasattr(self, "_query_embeddings"):
-                    self._query_embeddings = {}
-                if query in self._query_embeddings:
-                    q_vec = self._query_embeddings[query]
-                else:
+                with self._lock:
+                    if not hasattr(self, "_query_embeddings") or not isinstance(self._query_embeddings, OrderedDict):
+                        self._query_embeddings = OrderedDict(getattr(self, "_query_embeddings", {}))
+                    if query in self._query_embeddings:
+                        q_vec = self._query_embeddings[query]
+                        self._query_embeddings.move_to_end(query)
+                    else:
+                        q_vec = None
+
+                if q_vec is None:
                     query_embed_fn = getattr(self._embed_fn, "embed_queries", None)
                     q_vec = query_embed_fn([query]) if callable(query_embed_fn) else self._embed_fn([query])
                     if q_vec is not None and len(q_vec) > 0:
-                        self._query_embeddings[query] = q_vec
+                        with self._lock:
+                            self._query_embeddings[query] = q_vec
+                            self._query_embeddings.move_to_end(query)
+                            while len(self._query_embeddings) > self.MAX_QUERY_EMBED_CACHE:
+                                self._query_embeddings.popitem(last=False)
 
                 if q_vec is not None and len(q_vec) > 0:
-                    if not hasattr(self, "_chunk_embeddings"):
-                        self._chunk_embeddings = {}
-                    uncached = [c for c in eligible if c.chunk_id not in self._chunk_embeddings]
+                    with self._lock:
+                        if not hasattr(self, "_chunk_embeddings"):
+                            self._chunk_embeddings = {}
+                        uncached = [c for c in eligible if c.chunk_id not in self._chunk_embeddings]
+
                     if uncached:
                         passage_embed_fn = getattr(self._embed_fn, "embed_passages", None)
                         passage_texts = [c.text for c in uncached]
@@ -509,82 +637,119 @@ class WorkspaceRepository:
                             else self._embed_fn(passage_texts)
                         )
                         if new_vecs is not None and len(new_vecs) == len(uncached):
-                            for c, v in zip(uncached, new_vecs):
-                                self._chunk_embeddings[c.chunk_id] = v
+                            with self._lock:
+                                for c, v in zip(uncached, new_vecs):
+                                    self._chunk_embeddings[c.chunk_id] = v
+                                self._emb_matrix = None
+                                self._emb_norms = None
+                                self._emb_matrix_count = -1
 
-                    c_vecs = [self._chunk_embeddings.get(c.chunk_id) for c in eligible]
-                    if all(v is not None for v in c_vecs):
-                        import numpy as np
-                        q_arr = np.asarray(q_vec[0], dtype=np.float32)
-                        c_arr = np.asarray(c_vecs, dtype=np.float32)
-                        q_norm = np.linalg.norm(q_arr)
-                        c_norms = np.linalg.norm(c_arr, axis=1)
-                        denom = np.maximum(c_norms * q_norm, 1e-9)
-                        sims = np.dot(c_arr, q_arr) / denom
-                        dense_scores_map = {eligible[i].chunk_id: float(sims[i]) for i in range(len(eligible))}
-                        dense_sorted_indices = sorted(range(len(eligible)), key=lambda i: sims[i], reverse=True)
-                        rank_dense = {eligible[idx].chunk_id: r for r, idx in enumerate(dense_sorted_indices, start=1)}
+                    import numpy as np
+
+                    q_arr = np.asarray(q_vec[0], dtype=np.float32)
+                    q_norm = float(np.linalg.norm(q_arr))
+
+                    sims_arr = None
+                    with self._lock:
+                        if (
+                            self._emb_matrix is None or self._emb_matrix_count != len(self.chunks)
+                        ) and len(self._chunk_embeddings) >= len(self.chunks):
+                            all_vecs = [self._chunk_embeddings.get(c.chunk_id) for c in self.chunks]
+                            if all(v is not None for v in all_vecs):
+                                mat = np.asarray(all_vecs, dtype=np.float32)
+                                norms = np.linalg.norm(mat, axis=1)
+                                self._emb_matrix = mat
+                                self._emb_norms = np.maximum(norms, 1e-9)
+                                self._emb_matrix_count = len(self.chunks)
+                                # Replace dict entries with views into contiguous matrix to avoid duplicate RAM
+                                for i_c, c_obj in enumerate(self.chunks):
+                                    self._chunk_embeddings[c_obj.chunk_id] = mat[i_c]
+
+                        if self._emb_matrix is not None and self._emb_matrix_count == len(self.chunks):
+                            if n_eligible == len(self.chunks):
+                                c_mat = self._emb_matrix
+                                c_norms = self._emb_norms
+                            else:
+                                c_mat = self._emb_matrix[eligible_indices]
+                                c_norms = self._emb_norms[eligible_indices]
+                            denom = np.maximum(c_norms * max(q_norm, 1e-9), 1e-9)
+                            sims_arr = np.dot(c_mat, q_arr) / denom
+                        else:
+                            c_vecs = [self._chunk_embeddings.get(c.chunk_id) for c in eligible]
+                            if all(v is not None for v in c_vecs):
+                                c_arr = np.asarray(c_vecs, dtype=np.float32)
+                                c_norms = np.linalg.norm(c_arr, axis=1)
+                                denom = np.maximum(c_norms * max(q_norm, 1e-9), 1e-9)
+                                sims_arr = np.dot(c_arr, q_arr) / denom
+
+                    if sims_arr is not None:
+                        dense_sims = [float(x) for x in sims_arr]
+                        dense_sorted_indices = np.argsort(-sims_arr, kind="mergesort")
+                        rank_dense_pos = [0] * n_eligible
+                        for r, idx in enumerate(dense_sorted_indices, start=1):
+                            rank_dense_pos[int(idx)] = r
             except Exception:
-                dense_scores_map = {}
-                rank_dense = {}
+                dense_sims = None
+                rank_dense_pos = None
 
         # 4. Reciprocal Rank Fusion (RRF) & Absolute Relevance Score Calibration
-        scored_chunks: List[DocumentChunk] = []
+        score_floor = float(getattr(self._embed_fn, "score_floor", 0.0) or 0.0)
+        has_floor = 0.0 < score_floor < 1.0
+        base_scores: List[float] = [0.0] * n_eligible
+        d_sims_cal: List[float] = [0.0] * n_eligible
+        rrf_scores: List[float] = [0.0] * n_eligible
 
-        for chunk in eligible:
-            cid = chunk.chunk_id
-            r_bm25 = rank_bm25[cid]
-            b_norm = norm_bm25_map[cid]
-            overlap = overlap_map[cid]
-            lex_score = 0.6 * b_norm + 0.4 * overlap
-
-            c_copy = chunk.model_copy()
-            c_copy.bm25_score = round(b_norm, 4)
-
-            if cid in rank_dense:
-                r_d = rank_dense[cid]
-                raw_sim = dense_scores_map[cid]
-                score_floor = float(getattr(self._embed_fn, "score_floor", 0.0) or 0.0)
-                if 0.0 < score_floor < 1.0:
-                    d_sim = max(0.0, (raw_sim - score_floor) / (1.0 - score_floor))
-                else:
-                    d_sim = raw_sim
-                c_copy.dense_score = round(d_sim, 4)
-                # Standard RRF formula
-                rrf = 1.0 / (60.0 + r_bm25) + 1.0 / (60.0 + r_d)
-                # Calibrated absolute score in [0.0, 1.0]
-                calibrated_score = max(d_sim, lex_score)
-                c_copy.score = round(min(1.0, max(0.0, calibrated_score)), 4)
+        for i in range(n_eligible):
+            r_bm25 = rank_bm25_pos[i]
+            lex_score = 0.6 * norm_bm25_list[i] + 0.4 * overlaps[i]
+            if dense_sims is not None and rank_dense_pos is not None:
+                r_d = rank_dense_pos[i]
+                raw_sim = dense_sims[i]
+                d_sim = max(0.0, (raw_sim - score_floor) / (1.0 - score_floor)) if has_floor else raw_sim
+                d_sims_cal[i] = round(d_sim, 4)
+                rrf_scores[i] = round(1.0 / (60.0 + r_bm25) + 1.0 / (60.0 + r_d), 6)
+                base_scores[i] = round(min(1.0, max(0.0, max(d_sim, lex_score))), 4)
             else:
-                c_copy.dense_score = 0.0
-                rrf = 1.0 / (60.0 + r_bm25)
-                c_copy.score = round(min(1.0, max(0.0, lex_score)), 4)
+                rrf_scores[i] = round(1.0 / (60.0 + r_bm25), 6)
+                base_scores[i] = round(min(1.0, max(0.0, lex_score)), 4)
 
-            c_copy.rrf_score = round(rrf, 6)
-            scored_chunks.append(c_copy)
+        # 5. Exact Branch-and-Bound Pinpoint Reranker (materializes DocumentChunk copies only for viable top-k candidates)
+        import heapq
 
-        # 5. Pinpoint Reranker: Detect specific entities, numbers, dates, or exact phrases
-        q_lower = query.lower()
+        if n_eligible <= top_k:
+            candidate_indices = list(range(n_eligible))
+        else:
+            kth_base = heapq.nlargest(top_k, base_scores)[-1]
+            # Max pinpoint bonus is 0.42 (0.15 + 0.12 + 0.15), or 0.084 when base_score < 0.10
+            candidate_indices = [
+                i for i in range(n_eligible)
+                if base_scores[i] + (0.084 if base_scores[i] < 0.10 else 0.42) >= kth_base
+            ]
+
         is_temporal_q = any(w in q_lower for w in ["khi nào", "hạn chót", "hạn nộp", "thời hạn", "deadline", "ngày", "tuần", "tháng", "when", "due"])
         is_numeric_q = any(w in q_lower for w in ["bao nhiêu", "mấy", "tỷ lệ", "phần trăm", "điểm", "trang", "pages", "how many", "count"])
         clean_q_phrase = re.sub(r"[^\w\s]", "", q_lower).strip()
 
-        for c_copy in scored_chunks:
+        scored_chunks: List[DocumentChunk] = []
+        for i in candidate_indices:
+            chunk = eligible[i]
+            c_copy = chunk.model_copy()
+            c_copy.bm25_score = round(norm_bm25_list[i], 4)
+            c_copy.dense_score = d_sims_cal[i] if dense_sims is not None else 0.0
+            c_copy.rrf_score = rrf_scores[i]
+
             c_text_lower = c_copy.text.lower()
             pinpoint_bonus = 0.0
 
-            # Signal A: Exact query phrase substring match (clean without punctuation)
             if len(clean_q_phrase) >= 6 and clean_q_phrase in c_text_lower:
                 pinpoint_bonus += 0.15
 
-            # Signal B: Temporal entities (explicit dates like DD/MM/YYYY or 'ngày X')
             if is_temporal_q:
                 has_date = bool(re.search(r"\b(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2}|ngày\s*\d{1,2}|tháng\s*\d{1,2})\b", c_copy.text))
                 has_deadline_kw = any(w in c_text_lower for w in ["deadline", "hạn nộp", "thời hạn", "hạn chót", "submission", "due"])
                 if has_date or has_deadline_kw:
                     pinpoint_bonus += 0.12
 
-            # Signal C: Numeric / Page entities (ranges like '12-18 trang', percentages '%')
             if is_numeric_q:
                 has_number_unit = bool(re.search(r"\b\d+([–-]\d+)?\s*(trang|pages|%|điểm|ngày|days|tuần)\b", c_copy.text))
                 has_number = bool(re.search(r"\b\d+([–-]\d+)?\b", c_copy.text))
@@ -593,16 +758,13 @@ class WorkspaceRepository:
                 elif has_number:
                     pinpoint_bonus += 0.08
 
-            # Relevance Gate: Pinpoint bonus applies strongly to relevant candidates,
-            # while scaling down on completely ungrounded candidates (score < 0.10) to prevent noise takeover
-            if c_copy.score < 0.10:
+            if base_scores[i] < 0.10:
                 pinpoint_bonus *= 0.2
 
             c_copy.pinpoint_score = round(pinpoint_bonus, 4)
-            c_copy.score = round(min(1.0, c_copy.score + pinpoint_bonus), 4)
+            c_copy.score = round(min(1.0, base_scores[i] + pinpoint_bonus), 4)
+            scored_chunks.append(c_copy)
 
-        # Sort by calibrated score (which cleanly merges RRF lexical/dense relevance and pinpoint boost),
-        # using pinpoint_score and rrf_score as deterministic tie-breakers
         scored_chunks.sort(key=lambda x: (x.score, x.pinpoint_score, x.rrf_score), reverse=True)
         return scored_chunks[:top_k]
 
@@ -613,6 +775,9 @@ class WorkspaceRepository:
         Eliminates duplicate boundary lines caused by 2-line sliding window overlap.
         Registers case-insensitive and extension-tolerant doc_id aliases.
         """
+        if self._page_lookup_cache is not None and self._page_lookup_chunk_count == len(self.chunks):
+            return self._page_lookup_cache
+
         # Step 1: Collect ordered lines per (doc_id, page_number)
         page_lines_map: Dict[Tuple[str, int], Dict[int, str]] = {}
         page_meta_map: Dict[Tuple[str, int], Dict[str, Any]] = {}
@@ -681,6 +846,8 @@ class WorkspaceRepository:
                 if ak not in lookup:
                     lookup[ak] = entry
 
+        self._page_lookup_cache = lookup
+        self._page_lookup_chunk_count = len(self.chunks)
         return lookup
 
     def seed_demo_workspace(self) -> None:

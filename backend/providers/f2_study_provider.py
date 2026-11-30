@@ -50,7 +50,7 @@ class OllamaStudyProvider:
     name = "ollama"
 
     def __init__(
-        self, base_url: str = "http://localhost:11434", model: str = "qwen2.5:7b",
+        self, base_url: str = "http://localhost:11434", model: str = "qwen3.5:9b",
         *, transport: httpx.BaseTransport | None = None,
     ):
         url = httpx.URL(base_url)

@@ -19,7 +19,7 @@ services:
       # If you wish to connect to Ollama running on your host machine instead,
       # set OLLAMA_DOCKER_URL=http://host.docker.internal:11434 in .env.
       - OLLAMA_BASE_URL=${OLLAMA_DOCKER_URL:-http://ollama:11434}
-      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen2.5:7b}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen3.5:9b}
       - OLLAMA_TAGS_CACHE_TTL=${OLLAMA_TAGS_CACHE_TTL:-60}
       - OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE:-30m}
       - OLLAMA_NUM_CTX=${OLLAMA_NUM_CTX:-3072}
@@ -42,7 +42,8 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
-      - ollama
+      ollama:
+        condition: service_healthy
     restart: unless-stopped
     networks:
       - workspaceai-net
@@ -64,13 +65,13 @@ services:
       - workspaceai-net
 
   # ============================================================================
-  # Local Ollama LLM Service (Runs Qwen2.5 / Llama models locally)
+  # Local Ollama LLM Service (Runs Qwen3.5 / Llama models inside Docker)
   # ============================================================================
   ollama:
     image: ollama/ollama:latest
     container_name: workspaceai-ollama
     ports:
-      - "11434:11434" # Ollama API endpoint (http://localhost:11434)
+      - "${OLLAMA_HOST_PORT:-11434}:11434" # Ollama API endpoint (http://localhost:11434)
     environment:
       - OLLAMA_FLASH_ATTENTION=${OLLAMA_FLASH_ATTENTION:-1}
       - OLLAMA_KV_CACHE_TYPE=${OLLAMA_KV_CACHE_TYPE:-q8_0}
@@ -78,7 +79,30 @@ services:
       - OLLAMA_MAX_LOADED_MODELS=${OLLAMA_MAX_LOADED_MODELS:-1}
     volumes:
       - ollama_models:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
     restart: unless-stopped
+    networks:
+      - workspaceai-net
+
+  # ============================================================================
+  # One-shot Init Service: Auto-pulls configured Ollama model into Docker volume
+  # ============================================================================
+  ollama-pull:
+    image: ollama/ollama:latest
+    container_name: workspaceai-ollama-pull
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      - OLLAMA_HOST=http://ollama:11434
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen3.5:9b}
+    entrypoint: ["/bin/sh", "-c", "echo \"Pulling Ollama model: $$OLLAMA_MODEL\" && ollama pull \"$$OLLAMA_MODEL\""]
+    restart: "no"
     networks:
       - workspaceai-net
 
