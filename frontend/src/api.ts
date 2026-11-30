@@ -41,6 +41,7 @@ export class ApiError extends Error {
   constructor(
     message: string,
     public status?: number,
+    public code?: string,
   ) {
     super(message);
   }
@@ -65,11 +66,18 @@ export async function request<T>(
     });
     const data = await response.json().catch(() => null);
     if (!response.ok) {
+      const detailObj =
+        data?.detail && typeof data.detail === "object"
+          ? (data.detail as { code?: unknown; message?: unknown })
+          : undefined;
       const detail =
         typeof data?.detail === "string"
           ? data.detail
-          : `Server request failed (${response.status}).`;
-      throw new ApiError(detail, response.status);
+          : typeof detailObj?.message === "string"
+            ? detailObj.message
+            : `Server request failed (${response.status}).`;
+      const code = typeof detailObj?.code === "string" ? detailObj.code : undefined;
+      throw new ApiError(detail, response.status, code);
     }
     if (!data || typeof data !== "object")
       throw new ApiError("The server returned an unreadable response.");

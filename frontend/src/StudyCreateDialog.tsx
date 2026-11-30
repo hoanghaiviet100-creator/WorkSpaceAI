@@ -187,6 +187,21 @@ function StudyCreateForm({
               <option value="en">English</option>
             </select>
           </label>
+          <label className="study-language">
+            Question style
+            <select
+              value={config.style ?? "learning"}
+              onChange={(event) =>
+                onChange({
+                  ...config,
+                  style: event.target.value as StudyConfig["style"],
+                })
+              }
+            >
+              <option value="learning">Learning objectives</option>
+              <option value="cloze">Fill-in-the-blank (Cloze)</option>
+            </select>
+          </label>
           <fieldset className="study-create-sources">
             <legend>Sources</legend>
             <details

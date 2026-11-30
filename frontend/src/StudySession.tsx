@@ -15,9 +15,20 @@ import {
   Maximize2,
   Minimize2,
   RotateCcw,
+  ShieldAlert,
+  ShieldCheck,
   Shuffle,
   X,
 } from "lucide-react";
+import {
+  extractStudyErrorMessage,
+  flashcardActionApi,
+  startStudyPracticeApi,
+  submitQuizPracticeApi,
+  toStudyCitation,
+  type FlashcardPracticePayload,
+  type QuizPracticeStartPayload,
+} from "./f2-study-api";
 import {
   quizTopics,
   scoreQuiz,
@@ -30,6 +41,7 @@ import {
 
 type SessionProps = {
   set: StudySet;
+  workspaceId?: string;
   expanded: boolean;
   onExpand: () => void;
   onBack: () => void;
@@ -123,16 +135,60 @@ function SourceChip({
   citation: StudyCitation;
   open: () => void;
 }) {
+  const lineSuffix =
+    citation.startLine && citation.endLine
+      ? ` · L${citation.startLine}${citation.endLine !== citation.startLine ? `-${citation.endLine}` : ""}`
+      : "";
   return (
     <button
       className="study-citation"
       onClick={open}
-      title={`${citation.file} · Page ${citation.page}`}
+      title={`${citation.file} · Page ${citation.page}${lineSuffix}`}
     >
       <BookOpen size={15} />
       <span>{citation.file}</span>
-      <span>· p. {citation.page}</span>
+      <span>
+        · p. {citation.page}
+        {lineSuffix}
+      </span>
     </button>
+  );
+}
+
+function StudyStatusBanner({ set }: { set: StudySet }) {
+  const isUnverifiedDraft =
+    set.practiceMode === "unverified_draft" || set.isVerified === false;
+  const label =
+    set.engine === "sample"
+      ? "Sample preview · illustrative content"
+      : set.offlineExtractive
+        ? "Offline extractive mode · sources indexed locally"
+        : isUnverifiedDraft
+          ? "Unverified draft · review source citations below"
+          : set.isVerified
+            ? "Verified against workspace sources"
+            : null;
+  if (!label && !set.stale && !set.note) return null;
+  return (
+    <div className="study-status-banner" role="status">
+      {label && (
+        <span className="study-verification-pill">
+          {isUnverifiedDraft ? (
+            <ShieldAlert size={14} />
+          ) : (
+            <ShieldCheck size={14} />
+          )}
+          <span>{label}</span>
+        </span>
+      )}
+      {set.note && <p className="study-status-note">{set.note}</p>}
+      {set.stale && (
+        <p className="study-error">
+          Source documents were updated or removed after this set was generated.
+          Regenerate to practice with current sources.
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -160,6 +216,7 @@ export default function StudySession(props: SessionProps) {
           <span>
             {flashcard ? "Flashcard" : "Quiz"}
             {set.engine === "sample" ? " · Sample set" : ""}
+            {set.offlineExtractive ? " · Offline extractive" : ""}
           </span>
         </div>
         <button
@@ -172,22 +229,88 @@ export default function StudySession(props: SessionProps) {
           {expanded ? <Minimize2 size={18} /> : <Maximize2 size={18} />}
         </button>
       </header>
+      <StudyStatusBanner set={set} />
       {flashcard ? <Flashcards {...props} /> : <Quiz {...props} />}
     </>
   );
 }
 
-function Flashcards({ set, onUpdate, onSource }: SessionProps) {
+function Flashcards({ set, workspaceId, onUpdate, onSource }: SessionProps) {
+  const liveBackend = !!(set.backendSetId && workspaceId);
   const scroll = useRef<HTMLDivElement>(null);
   const [order, setOrder] = useState(() => set.items.map((item) => item.id));
   const [cardId, setCardId] = useState(order[0]);
   const [flipped, setFlipped] = useState(false);
   const [unmastered, setUnmastered] = useState(false);
+  const [sessionId, setSessionId] = useState<string | null>(
+    set.practiceSessionId ?? null,
+  );
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const [needsDraftConfirm, setNeedsDraftConfirm] = useState(false);
+  const [starting, setStarting] = useState(liveBackend);
   const [flight, setFlight] = useState<{
     item: StudyItem;
     back: boolean;
     remembered: boolean;
   } | null>(null);
+
+  const initLiveSession = (allowDraft: boolean) => {
+    if (!set.backendSetId || !workspaceId) return;
+    setStarting(true);
+    setSessionError(null);
+    setNeedsDraftConfirm(false);
+    void startStudyPracticeApi(workspaceId, set.backendSetId, {
+      session_id: allowDraft ? undefined : set.practiceSessionId,
+      allow_unverified_review: allowDraft,
+    })
+      .then((res) => {
+        if (res.kind !== "flashcards") return;
+        const fc = res as FlashcardPracticePayload;
+        setSessionId(fc.session_id);
+        setCardId(fc.card_id);
+        setFlipped(fc.revealed);
+        onUpdate((current) => ({
+          ...current,
+          practiceSessionId: fc.session_id,
+          isVerified: fc.is_verified,
+          practiceMode: fc.practice_mode,
+          mastered: Object.fromEntries(fc.mastered_ids.map((id) => [id, true])),
+          items: current.items.map((it) =>
+            it.id === fc.card_id && fc.revealed && fc.back
+              ? {
+                  ...it,
+                  answer: fc.back,
+                  citation: fc.source_refs?.[0]
+                    ? toStudyCitation(
+                        fc.source_refs[0],
+                        current.config.sourceIds[0] ?? "",
+                      )
+                    : it.citation,
+                }
+              : it,
+          ),
+        }));
+      })
+      .catch((error) => {
+        const { code, message } = extractStudyErrorMessage(error);
+        if (code === "RESOURCE_NOT_READY") {
+          setNeedsDraftConfirm(true);
+        } else if (code === "SOURCE_CHANGED") {
+          onUpdate((c) => ({ ...c, stale: true }));
+          setSessionError(message);
+        } else {
+          setSessionError(message);
+        }
+      })
+      .finally(() => setStarting(false));
+  };
+
+  useEffect(() => {
+    if (!liveBackend) return;
+    initLiveSession(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [set.backendSetId, workspaceId]);
+
   useEffect(() => {
     if (!flight) return;
     const preference = matchMedia("(prefers-reduced-motion: reduce)");
@@ -201,14 +324,70 @@ function Flashcards({ set, onUpdate, onSource }: SessionProps) {
   const cardTextId = useId();
   const mastered = set.mastered ?? {};
   const remembered = set.items.filter((item) => mastered[item.id]).length;
-  const visible = unmastered ? order.filter((id) => !mastered[id]) : order;
+  const visible =
+    liveBackend || !unmastered ? order : order.filter((id) => !mastered[id]);
   const index = Math.max(0, visible.indexOf(cardId));
   const item = set.items.find((candidate) => candidate.id === visible[index]);
   const select = (id: string) => {
     setCardId(id);
     setFlipped(false);
   };
+  const applyFlashcardPayload = (fc: FlashcardPracticePayload) => {
+    setCardId(fc.card_id);
+    setFlipped(fc.revealed);
+    onUpdate((current) => ({
+      ...current,
+      mastered: Object.fromEntries(fc.mastered_ids.map((id) => [id, true])),
+      items: current.items.map((it) =>
+        it.id === fc.card_id && fc.revealed && fc.back
+          ? {
+              ...it,
+              answer: fc.back,
+              citation: fc.source_refs?.[0]
+                ? toStudyCitation(
+                    fc.source_refs[0],
+                    current.config.sourceIds[0] ?? "",
+                  )
+                : it.citation,
+              sourceRefs: fc.source_refs?.map((r) =>
+                toStudyCitation(r, current.config.sourceIds[0] ?? ""),
+              ),
+            }
+          : it,
+      ),
+    }));
+  };
+  const handleFlip = () => {
+    if (!item) return;
+    if (liveBackend && workspaceId && sessionId) {
+      void flashcardActionApi(workspaceId, sessionId, {
+        action: "flip",
+        card_id: item.id,
+      })
+        .then(applyFlashcardPayload)
+        .catch((error) => {
+          const { message } = extractStudyErrorMessage(error);
+          setSessionError(message);
+        });
+      return;
+    }
+    setFlipped((value) => !value);
+  };
   const move = (delta: number) => {
+    if (!item) return;
+    if (liveBackend && workspaceId && sessionId) {
+      const action = delta > 0 ? "next" : "previous";
+      void flashcardActionApi(workspaceId, sessionId, {
+        action,
+        card_id: item.id,
+      })
+        .then(applyFlashcardPayload)
+        .catch((error) => {
+          const { message } = extractStudyErrorMessage(error);
+          setSessionError(message);
+        });
+      return;
+    }
     const next = visible[index + delta];
     if (next) select(next);
   };
@@ -216,6 +395,27 @@ function Flashcards({ set, onUpdate, onSource }: SessionProps) {
     if (!item) return;
     if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
       setFlight({ item, back: flipped, remembered: value });
+    }
+    if (liveBackend && workspaceId && sessionId) {
+      void flashcardActionApi(workspaceId, sessionId, {
+        action: "mastered",
+        card_id: item.id,
+        mastered: value,
+      })
+        .then((fc) => {
+          applyFlashcardPayload(fc);
+          if (index + 1 < visible.length) {
+            return flashcardActionApi(workspaceId, sessionId, {
+              action: "next",
+              card_id: fc.card_id,
+            }).then(applyFlashcardPayload);
+          }
+        })
+        .catch((error) => {
+          const { message } = extractStudyErrorMessage(error);
+          setSessionError(message);
+        });
+      return;
     }
     onUpdate((current) => ({
       ...current,
@@ -245,7 +445,7 @@ function Flashcards({ set, onUpdate, onSource }: SessionProps) {
         return;
       if (event.code === "Space") {
         event.preventDefault();
-        setFlipped((value) => !value);
+        handleFlip();
       } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
         event.preventDefault();
         move(event.key === "ArrowLeft" ? -1 : 1);
@@ -254,6 +454,50 @@ function Flashcards({ set, onUpdate, onSource }: SessionProps) {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   });
+  if (liveBackend && starting) {
+    return (
+      <div className="study-scroll" ref={scroll}>
+        <div className="study-content">
+          <p className="study-skeleton" role="status">
+            Starting practice session…
+          </p>
+        </div>
+      </div>
+    );
+  }
+  if (liveBackend && needsDraftConfirm) {
+    return (
+      <div className="study-scroll" ref={scroll}>
+        <div className="study-content">
+          <div className="study-empty">
+            <ShieldAlert size={24} />
+            <h3>Review required before verified practice</h3>
+            <p>
+              These flashcards are outside automated proof (REVIEW_REQUIRED). You
+              can still study them as an unverified draft with source citations.
+            </p>
+            <button
+              className="button study-primary"
+              onClick={() => initLiveSession(true)}
+            >
+              Open unverified draft
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+  if (liveBackend && sessionError) {
+    return (
+      <div className="study-scroll" ref={scroll}>
+        <div className="study-content">
+          <p className="study-error" role="alert">
+            {sessionError}
+          </p>
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="study-scroll" ref={scroll}>
       <div className="study-content">
@@ -270,37 +514,39 @@ function Flashcards({ set, onUpdate, onSource }: SessionProps) {
           max={set.items.length}
           label="Cards mastered"
         />
-        <div className="study-actions study-card-options">
-          <button
-            className="button"
-            onClick={() => {
-              const next = shuffled(order);
-              setOrder(next);
-              const first = next.find((id) => !unmastered || !mastered[id]);
-              if (first) select(first);
-            }}
-          >
-            <Shuffle size={16} /> Shuffle
-          </button>
-          <label>
-            <input
-              type="checkbox"
-              checked={unmastered}
-              onChange={(event) => {
-                setUnmastered(event.target.checked);
-                setFlipped(false);
+        {!liveBackend && (
+          <div className="study-actions study-card-options">
+            <button
+              className="button"
+              onClick={() => {
+                const next = shuffled(order);
+                setOrder(next);
+                const first = next.find((id) => !unmastered || !mastered[id]);
+                if (first) select(first);
               }}
-            />{" "}
-            Only unmastered cards
-          </label>
-        </div>
+            >
+              <Shuffle size={16} /> Shuffle
+            </button>
+            <label>
+              <input
+                type="checkbox"
+                checked={unmastered}
+                onChange={(event) => {
+                  setUnmastered(event.target.checked);
+                  setFlipped(false);
+                }}
+              />{" "}
+              Only unmastered cards
+            </label>
+          </div>
+        )}
         <div className="study-card-stage" data-departing={!!flight}>
           {item ? (
             <button
               key={item.id}
               className="study-flip"
               data-flipped={flipped}
-              onClick={() => setFlipped(!flipped)}
+              onClick={handleFlip}
               aria-label={
                 flipped ? "Show question" : "Flip card to reveal answer"
               }
@@ -344,10 +590,12 @@ function Flashcards({ set, onUpdate, onSource }: SessionProps) {
         </div>
         {item && (
           <>
-            <SourceChip
-              citation={item.citation}
-              open={() => onSource(item.citation)}
-            />
+            {(!liveBackend || flipped) && item.citation.quote && (
+              <SourceChip
+                citation={item.citation}
+                open={() => onSource(item.citation)}
+              />
+            )}
             <div className="study-actions study-card-nav">
               <button
                 className="button"
@@ -386,7 +634,8 @@ function Flashcards({ set, onUpdate, onSource }: SessionProps) {
   );
 }
 
-function Quiz({ set, onUpdate, onSource, onReview }: SessionProps) {
+function Quiz({ set, workspaceId, onUpdate, onSource, onReview }: SessionProps) {
+  const liveBackend = !!(set.backendSetId && workspaceId);
   const initial: QuizProgress = {
     order: set.items.map((item) => item.id),
     answers: {},
@@ -400,9 +649,85 @@ function Quiz({ set, onUpdate, onSource, onReview }: SessionProps) {
     const next = items.findIndex(
       (item) => progress.answers[item.id] === undefined,
     );
-    return next === -1 ? items.length - 1 : next;
+    return next === -1 ? Math.max(0, items.length - 1) : next;
   });
   const [choice, setChoice] = useState<number | null>(null);
+  const [sessionId, setSessionId] = useState<string | null>(
+    set.practiceSessionId ?? null,
+  );
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const [needsDraftConfirm, setNeedsDraftConfirm] = useState(false);
+  const [starting, setStarting] = useState(liveBackend && !progress.complete);
+  const [submitting, setSubmitting] = useState(false);
+
+  const initLiveQuiz = (allowDraft: boolean, forceNewSession = false) => {
+    if (!set.backendSetId || !workspaceId) return;
+    setStarting(true);
+    setSessionError(null);
+    setNeedsDraftConfirm(false);
+    void startStudyPracticeApi(workspaceId, set.backendSetId, {
+      session_id: forceNewSession || allowDraft ? undefined : set.practiceSessionId,
+      allow_unverified_review: allowDraft,
+    })
+      .then((res) => {
+        if (res.kind !== "quiz") return;
+        const qRes = res as QuizPracticeStartPayload;
+        setSessionId(qRes.session_id);
+        onUpdate((current) => {
+          const updatedItems: StudyItem[] = qRes.questions.map((q) => {
+            const existing = current.items.find((it) => it.id === q.question_id);
+            return {
+              id: q.question_id,
+              question: q.question,
+              answer: existing?.answer ?? "",
+              topic: existing?.topic ?? "Source concept",
+              citation: existing?.citation ?? {
+                docId: current.config.sourceIds[0] ?? "",
+                file: current.config.sourceIds[0] ?? "",
+                page: 1,
+                startLine: 1,
+                endLine: 1,
+                quote: "",
+              },
+              options: q.options.map((o) => o.text),
+              optionIds: q.options.map((o) => o.option_id),
+              supportStatus: q.support_status,
+            };
+          });
+          return {
+            ...current,
+            practiceSessionId: qRes.session_id,
+            isVerified: qRes.is_verified,
+            practiceMode: qRes.practice_mode,
+            items: updatedItems,
+            quiz: {
+              order: updatedItems.map((i) => i.id),
+              answers: forceNewSession ? {} : (current.quiz?.answers ?? {}),
+              complete: qRes.status === "SUBMITTED",
+            },
+          };
+        });
+      })
+      .catch((error) => {
+        const { code, message } = extractStudyErrorMessage(error);
+        if (code === "RESOURCE_NOT_READY") {
+          setNeedsDraftConfirm(true);
+        } else if (code === "SOURCE_CHANGED") {
+          onUpdate((c) => ({ ...c, stale: true }));
+          setSessionError(message);
+        } else {
+          setSessionError(message);
+        }
+      })
+      .finally(() => setStarting(false));
+  };
+
+  useEffect(() => {
+    if (!liveBackend || progress.complete) return;
+    initLiveQuiz(false, !set.practiceSessionId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [set.backendSetId, workspaceId]);
+
   const item = items[position];
   const chosen = item ? progress.answers[item.id] : undefined;
   const wrong = items.filter(
@@ -410,13 +735,122 @@ function Quiz({ set, onUpdate, onSource, onReview }: SessionProps) {
   );
   const score = scoreQuiz(items, progress.answers);
   const restart = (order: string[]) => {
-    onUpdate((current) => ({
-      ...current,
-      quiz: { order, answers: {}, complete: false },
-    }));
     setPosition(0);
     setChoice(null);
+    if (liveBackend) {
+      onUpdate((current) => ({
+        ...current,
+        practiceSessionId: undefined,
+        quiz: { order, answers: {}, complete: false },
+      }));
+      initLiveQuiz(set.practiceMode === "unverified_draft", true);
+    } else {
+      onUpdate((current) => ({
+        ...current,
+        quiz: { order, answers: {}, complete: false },
+      }));
+    }
   };
+
+  const submitLiveQuiz = (finalAnswers: Record<string, number>) => {
+    if (!workspaceId || !sessionId) return;
+    setSubmitting(true);
+    setSessionError(null);
+    const payload = items.flatMap((q) => {
+      const idx = finalAnswers[q.id];
+      const optId = idx !== undefined ? q.optionIds?.[idx] : undefined;
+      return optId ? [{ question_id: q.id, option_id: optId }] : [];
+    });
+    void submitQuizPracticeApi(workspaceId, sessionId, payload)
+      .then((res) => {
+        const feedbackById = new Map(res.items.map((it) => [it.question_id, it]));
+        onUpdate((current) => ({
+          ...current,
+          isVerified: res.is_verified,
+          practiceMode: res.practice_mode,
+          items: current.items.map((it) => {
+            const fb = feedbackById.get(it.id);
+            if (!fb) return it;
+            const correctIdx = it.optionIds?.indexOf(fb.correct_option_id);
+            const refs = fb.source_refs.map((r) =>
+              toStudyCitation(r, current.config.sourceIds[0] ?? ""),
+            );
+            return {
+              ...it,
+              answer: fb.explanation,
+              correctIndex:
+                correctIdx !== undefined && correctIdx >= 0 ? correctIdx : it.correctIndex,
+              supportStatus: fb.support_status,
+              citation: refs[0] ?? it.citation,
+              sourceRefs: refs,
+            };
+          }),
+          quiz: {
+            ...progress,
+            answers: finalAnswers,
+            complete: true,
+          },
+          lastScore: {
+            correct: res.correct_count,
+            total: res.total_count,
+            completedAt: new Date().toISOString(),
+          },
+        }));
+      })
+      .catch((error) => {
+        const { code, message } = extractStudyErrorMessage(error);
+        if (code === "SOURCE_CHANGED") {
+          onUpdate((c) => ({ ...c, stale: true }));
+        }
+        setSessionError(message);
+      })
+      .finally(() => setSubmitting(false));
+  };
+
+  if (liveBackend && !progress.complete && starting) {
+    return (
+      <div className="study-scroll">
+        <div className="study-content">
+          <p className="study-skeleton" role="status">
+            Starting quiz session…
+          </p>
+        </div>
+      </div>
+    );
+  }
+  if (liveBackend && !progress.complete && needsDraftConfirm) {
+    return (
+      <div className="study-scroll">
+        <div className="study-content">
+          <div className="study-empty">
+            <ShieldAlert size={24} />
+            <h3>Review required before verified practice</h3>
+            <p>
+              This quiz contains questions outside formal proof (REVIEW_REQUIRED).
+              Confirm to inspect and practice as an unverified draft with citations.
+            </p>
+            <button
+              className="button study-primary"
+              onClick={() => initLiveQuiz(true, true)}
+            >
+              Open unverified draft
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+  if (liveBackend && sessionError && !progress.complete) {
+    return (
+      <div className="study-scroll">
+        <div className="study-content">
+          <p className="study-error" role="alert">
+            {sessionError}
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   if (progress.complete) {
     const topics = quizTopics(items, progress.answers);
@@ -470,7 +904,7 @@ function Quiz({ set, onUpdate, onSource, onReview }: SessionProps) {
             ))}
           </section>
           <div className="study-actions">
-            {wrong.length > 0 && (
+            {wrong.length > 0 && !liveBackend && (
               <button
                 className="button"
                 onClick={() => restart(wrong.map((question) => question.id))}
@@ -487,12 +921,12 @@ function Quiz({ set, onUpdate, onSource, onReview }: SessionProps) {
           </div>
           <button
             className="study-text-button"
-            onClick={() => restart(initial.order)}
+            onClick={() => restart(set.items.map((i) => i.id))}
           >
             Retake quiz
           </button>
           {wrong.length > 0 && (
-            <details className="study-wrong">
+            <details className="study-wrong" open>
               <summary>
                 Review {wrong.length} missed{" "}
                 {wrong.length === 1 ? "question" : "questions"}
@@ -502,7 +936,7 @@ function Quiz({ set, onUpdate, onSource, onReview }: SessionProps) {
                   <strong>{question.question}</strong>
                   <p>
                     Your answer:{" "}
-                    {question.options?.[progress.answers[question.id]]}
+                    {question.options?.[progress.answers[question.id]] ?? "Unanswered"}
                   </p>
                   <p>
                     Answer: {question.options?.[question.correctIndex ?? -1]}
@@ -516,17 +950,37 @@ function Quiz({ set, onUpdate, onSource, onReview }: SessionProps) {
               ))}
             </details>
           )}
+          <details className="study-wrong">
+            <summary>All answers &amp; source citations ({items.length})</summary>
+            {items.map((question) => (
+              <article key={question.id}>
+                <strong>{question.question}</strong>
+                {question.supportStatus && (
+                  <p className="study-topic-note">Status: {question.supportStatus}</p>
+                )}
+                <p>
+                  Answer: {question.options?.[question.correctIndex ?? -1]}
+                </p>
+                <p>{question.answer}</p>
+                <SourceChip
+                  citation={question.citation}
+                  open={() => onSource(question.citation)}
+                />
+              </article>
+            ))}
+          </details>
         </div>
       </div>
     );
   }
   if (!item) return null;
   const answered = Object.keys(progress.answers).length;
+  const selectedForCurrent = choice ?? chosen;
   const next = () => {
     if (position + 1 < items.length) {
       setPosition(position + 1);
       setChoice(null);
-    } else {
+    } else if (!liveBackend) {
       onUpdate((current) => ({
         ...current,
         quiz: { ...progress, complete: true },
@@ -554,13 +1008,14 @@ function Quiz({ set, onUpdate, onSource, onReview }: SessionProps) {
             <label
               key={index}
               data-shake={
+                !liveBackend &&
                 choice !== null &&
                 chosen === choice &&
                 chosen === index &&
                 index !== item.correctIndex
               }
               data-result={
-                chosen === undefined
+                liveBackend || chosen === undefined
                   ? undefined
                   : index === item.correctIndex
                     ? "correct"
@@ -572,21 +1027,32 @@ function Quiz({ set, onUpdate, onSource, onReview }: SessionProps) {
               <input
                 type="radio"
                 name="study-answer"
-                checked={(chosen ?? choice) === index}
-                disabled={chosen !== undefined}
-                onChange={() => setChoice(index)}
+                checked={selectedForCurrent === index}
+                disabled={!liveBackend && chosen !== undefined}
+                onChange={() => {
+                  setChoice(index);
+                  if (liveBackend) {
+                    onUpdate((current) => ({
+                      ...current,
+                      quiz: {
+                        ...progress,
+                        answers: { ...progress.answers, [item.id]: index },
+                      },
+                    }));
+                  }
+                }}
               />
               <span>{option}</span>
-              {chosen !== undefined && index === item.correctIndex && (
+              {!liveBackend && chosen !== undefined && index === item.correctIndex && (
                 <Check size={18} aria-label="Correct answer" />
               )}
-              {chosen === index && index !== item.correctIndex && (
+              {!liveBackend && chosen === index && index !== item.correctIndex && (
                 <X size={18} aria-label="Incorrect answer" />
               )}
             </label>
           ))}
         </fieldset>
-        {chosen !== undefined && (
+        {!liveBackend && chosen !== undefined && (
           <div className="study-explanation" role="status">
             <strong>
               {chosen === item.correctIndex ? "Correct" : "Incorrect"}
@@ -599,7 +1065,38 @@ function Quiz({ set, onUpdate, onSource, onReview }: SessionProps) {
           </div>
         )}
         <div className="study-actions study-quiz-next">
-          {chosen === undefined ? (
+          {liveBackend ? (
+            <>
+              {position > 0 && (
+                <button
+                  className="button"
+                  onClick={() => {
+                    setPosition(position - 1);
+                    setChoice(null);
+                  }}
+                >
+                  <ArrowLeft size={16} /> Previous
+                </button>
+              )}
+              {position + 1 < items.length ? (
+                <button
+                  className="button study-primary"
+                  disabled={selectedForCurrent === undefined}
+                  onClick={next}
+                >
+                  Next question <ArrowRight size={16} />
+                </button>
+              ) : (
+                <button
+                  className="button study-primary"
+                  disabled={submitting || answered === 0}
+                  onClick={() => submitLiveQuiz(progress.answers)}
+                >
+                  {submitting ? "Submitting…" : "Submit quiz"}
+                </button>
+              )}
+            </>
+          ) : chosen === undefined ? (
             <button
               className="button study-primary"
               disabled={choice === null}

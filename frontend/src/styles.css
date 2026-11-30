@@ -3224,4 +3224,23 @@ mark {
 .math-sub {
   font-size: 0.72em;
 }
+.study-status-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--accent, #2563eb) 4%, transparent);
+  font-size: 12.5px;
+}
+.study-verification-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+.study-status-note {
+  margin: 0;
+  color: var(--muted);
+}
 
