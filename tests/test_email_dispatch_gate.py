@@ -156,7 +156,7 @@ def test_email_drafting_uses_selected_ollama_even_when_gemini_is_configured(mail
     provider = email_service.provider
     monkeypatch.setattr(settings, "llm_provider", "ollama")
     monkeypatch.setattr(settings, "gemini_api_key", "test-key-present")
-    local = Mock(return_value="SUBJECT: Deadline\nBODY: Please confirm the deadline.")
+    local = Mock(return_value='{"subject":"Deadline","body":"Please confirm the deadline."}')
     cloud = Mock()
     monkeypatch.setattr(provider, "call_ollama", local)
     monkeypatch.setattr(provider, "call_gemini", cloud)
@@ -164,6 +164,7 @@ def test_email_drafting_uses_selected_ollama_even_when_gemini_is_configured(mail
     draft = client.post("/api/email/generate", json=request)
     assert draft.status_code == 200
     assert draft.json()["subject"] == "Deadline"
+    assert local.call_args.kwargs == {"enforce_json": True}
     local.return_value = None
     assert client.post("/api/email/generate", json=request).status_code == 503
     assert client.post("/api/chat", json={"query": "Draft an email to reader@example.org."}).status_code == 503
