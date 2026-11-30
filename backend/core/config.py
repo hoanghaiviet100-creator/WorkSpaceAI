@@ -11,7 +11,7 @@ except ImportError:
 class Settings:
     llm_provider: str = os.getenv("LLM_PROVIDER", "mock")
     ollama_base_url: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-    ollama_model: str = os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
+    ollama_model: str = os.getenv("OLLAMA_MODEL", "qwen3.5:9b")
     ollama_embed_model: str = os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text")
     ollama_tags_cache_ttl: float = float(os.getenv("OLLAMA_TAGS_CACHE_TTL", "60.0"))
     ollama_keep_alive: str = os.getenv("OLLAMA_KEEP_ALIVE", "30m")

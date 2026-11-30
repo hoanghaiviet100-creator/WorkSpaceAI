@@ -186,11 +186,13 @@ class EmbeddingProvider:
                     size_in_gb=0.11,
                 )
 
+            cpu_threads = min(4, max(2, os.cpu_count() or 2))
             try:
                 self._fastembed_model = TextEmbedding(
                     model_name=target,
                     providers=["CPUExecutionProvider"],
                     local_files_only=True,
+                    threads=cpu_threads,
                 )
                 return True
             except Exception:
@@ -200,6 +202,7 @@ class EmbeddingProvider:
                 self._fastembed_model = TextEmbedding(
                     model_name=target,
                     providers=["CPUExecutionProvider"],
+                    threads=cpu_threads,
                 )
                 return True
         except Exception:
@@ -317,11 +320,14 @@ class EmbeddingProvider:
         if not self._load_attempted:
             self.load_model()
 
-        # 1. CPU FastEmbed ONNX
+        # 1. CPU FastEmbed ONNX (micro-batched to bound ONNX Runtime CPU arena RAM)
         if self.using_fastembed and self._fastembed_model is not None:
             try:
                 prepared = self._prepare_texts(texts, is_query=is_query)
-                vecs = list(self._fastembed_model.embed(prepared))
+                vecs = []
+                micro_batch_size = 16
+                for start in range(0, len(prepared), micro_batch_size):
+                    vecs.extend(self._fastembed_model.embed(prepared[start : start + micro_batch_size]))
                 arr = np.asarray(vecs, dtype=np.float32)
                 if arr.ndim == 2 and len(arr) == len(texts):
                     norms = np.linalg.norm(arr, axis=1, keepdims=True)

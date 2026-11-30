@@ -587,9 +587,12 @@ class QAService:
 
         # 4. Hybrid RRF Retrieval
         retrieved = self.repository.search(weighted_query, top_k=effective_top_k, selected_doc_ids=selected_doc_ids)
-        # Adaptive threshold: allow top-ranked chunks with score >= 0.20 when dense active, unless caller explicitly enforces tau_rel
+        # Adaptive threshold: respect configured tau_rel when anisotropic score_floor (e.g. E5=0.70) is active
+        score_floor = float(getattr(getattr(self.repository, "_embed_fn", None), "score_floor", 0.0) or 0.0)
         if tau_rel is not None:
             effective_min_score = tau_rel
+        elif score_floor > 0.0:
+            effective_min_score = min_score
         else:
             effective_min_score = min(min_score, 0.20 if dense_active else 0.25) if (retrieved and len(query.strip()) >= 4) else min_score
 

@@ -17,8 +17,10 @@ Covers:
    - GET  /api/email/audit-log
 """
 from datetime import datetime
+from pathlib import Path
 import smtplib
 import socket
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 import uuid
@@ -46,6 +48,8 @@ from backend.core.schemas import (
 from backend.main import app
 from backend.repositories.draft_repository import draft_repository
 from backend.services.email_service import email_service
+from backend.services.document_service import DocumentService
+from backend.repositories.workspace_repository import WorkspaceRepository
 
 
 class TestFeature3EmailReporting(unittest.TestCase):
@@ -57,6 +61,47 @@ class TestFeature3EmailReporting(unittest.TestCase):
 
     def tearDown(self):
         draft_repository.clear()
+
+    def test_uploaded_document_survives_mock_send_and_changed_content_is_rejected(self):
+        repo = WorkspaceRepository()
+        content = b"Meeting at 14:00"
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory)
+            with patch("backend.services.document_service.UPLOAD_CACHE_DIR", cache), patch(
+                "backend.services.email_service.UPLOAD_CACHE_DIR", cache
+            ), patch.object(email_service, "workspace_repo", repo):
+                doc = DocumentService(repository=repo).ingest_file("notes.txt", content)["document"]
+                def approve():
+                    draft = email_service.create_draft(
+                        workspace_id=self.test_ws_id, recipients="team@example.com",
+                        subject="Meeting", body="Agenda attached", attachments=[doc.doc_id],
+                    )
+                    return email_service.approve_draft_snapshot(draft.id, user_confirmed=True)
+
+                self.assertEqual(email_service.dispatch_email(approve().id)["status"], "SENT")
+                original = cache / doc.doc_id
+                self.assertEqual(original.read_bytes(), content)
+                next_draft = approve()
+                original.write_bytes(b"Different version")
+                with self.assertRaises(ValueError):
+                    email_service.dispatch_email(next_draft.id)
+
+    def test_chat_drafts_have_distinct_ids_and_use_only_selected_sources(self):
+        query = "Draft an email about the meeting"
+        with patch.object(email_service.workspace_repo, "search", return_value=[]) as search, patch.object(
+            email_service.provider, "generate_email_draft", return_value=("Meeting", "Please confirm.")
+        ):
+            ids = []
+            for selected in (["notes.txt"], []):
+                response = self.client.post("/api/chat", json={
+                    "query": query, "recipient_email": "team@example.com",
+                    "selected_doc_ids": selected,
+                })
+                self.assertEqual(response.status_code, 200, response.text)
+                ids.append(response.json()["draft"]["draft_id"])
+                search.assert_called_with(query, top_k=2, selected_doc_ids=selected)
+            self.assertNotEqual(*ids)
+            self.assertTrue(all(draft_repository.get(draft_id) for draft_id in ids))
 
     # -----------------------------------------------------------------------
     # 1. Pure stdlib isolation check

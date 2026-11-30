@@ -16,6 +16,8 @@ from backend.api.runtime_routes import router as runtime_router
 from backend.repositories.workspace_repository import workspace_repository
 
 
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Lifespan context manager: seeds workspace data at application startup."""

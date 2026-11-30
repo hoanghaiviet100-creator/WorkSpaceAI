@@ -29,7 +29,7 @@ class RuntimeService:
             "saved_locally": True,
             "offline_only": offline_only,
             "gemini_scope": "feature1",
-            "model_options": ["qwen2.5:7b", "gemini-flash-lite-latest"],
+            "model_options": ["qwen3.5:9b", "gemini-flash-lite-latest"],
             "provider_options": [
                 {
                     "id": "ollama",

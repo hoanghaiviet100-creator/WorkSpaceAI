@@ -167,7 +167,10 @@ class LLMProvider:
             # 1. Exact match
             if settings.ollama_model in names:
                 return settings.ollama_model
-            # 2. Check any local qwen2.5 variant (e.g. qwen2.5:3b, qwen2.5:7b, qwen2.5:14b)
+            # 2. Check any local qwen3.5 or qwen2.5 variant
+            for n in names:
+                if "qwen3.5" in n.lower():
+                    return n
             for n in names:
                 if "qwen2.5" in n.lower():
                     return n
