@@ -447,7 +447,7 @@ class LLMProvider:
                         cited_end_line=c.end_line,
                         doc_version=c.doc_version,
                         doc_hash=c.doc_hash,
-                        evidence_quote=first_line,
+                        evidence_quote=clean_text,
                     )
                 )
             prefix = "[Trích đoạn tìm thấy trong nguồn (ngoại tuyến)] " if mode == "offline" else ""
