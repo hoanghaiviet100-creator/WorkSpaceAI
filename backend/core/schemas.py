@@ -97,6 +97,7 @@ class ReconciliationSummary(BaseModel):
 
 class GeneratedClaim(BaseModel):
     claim_text: str
+    section: Optional[str] = None
     cited_doc_id: str
     cited_page: int
     evidence_quote: str

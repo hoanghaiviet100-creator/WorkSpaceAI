@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import json
+import os
 import re
 import threading
 import time
@@ -16,6 +18,35 @@ from backend.providers.prompts import (
 )
 
 
+class LLMProviderError(RuntimeError):
+    """Structured error raised when the selected model provider fails or is misconfigured."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+@dataclass
+class GroundedQABundle:
+    """Structured QA output preserving both the synthesized answer and per-claim citations."""
+
+    answer: str
+    claims: List[GeneratedClaim] = field(default_factory=list)
+    abstain: bool = False
+    provider_used: str = "mock"
+    offline_extractive: bool = False
+
+
+def _safe_int(value: Any, default: int) -> int:
+    try:
+        if value is None or isinstance(value, bool):
+            return default
+        return int(value)
+    except (ValueError, TypeError):
+        return default
+
+
 def _safe_parse_json(text: str) -> Optional[dict]:
     """
     Safely extracts and parses JSON object from LLM response,
@@ -26,7 +57,6 @@ def _safe_parse_json(text: str) -> Optional[dict]:
 
     cleaned = text.strip()
 
-    # Strip markdown code blocks
     if "```json" in cleaned:
         match = re.search(r"```json\s*(.*?)\s*```", cleaned, re.DOTALL)
         if match:
@@ -36,7 +66,6 @@ def _safe_parse_json(text: str) -> Optional[dict]:
         if match:
             cleaned = match.group(1).strip()
 
-    # Try direct parse
     try:
         data = json.loads(cleaned)
         if isinstance(data, dict):
@@ -44,7 +73,6 @@ def _safe_parse_json(text: str) -> Optional[dict]:
     except Exception:
         pass
 
-    # Find leftmost { and rightmost }
     start = cleaned.find("{")
     end = cleaned.rfind("}")
     if start != -1 and end != -1 and end > start:
@@ -59,15 +87,52 @@ def _safe_parse_json(text: str) -> Optional[dict]:
     return None
 
 
+def _resolve_chunk_for_citation(
+    cit_doc_id: str,
+    cit_page: Optional[int],
+    chunks: List[DocumentChunk],
+) -> DocumentChunk:
+    """Finds the best matching chunk in retrieved candidates for provenance metadata."""
+    target = (cit_doc_id or "").strip().lower()
+    target_stem = target.rsplit(".", 1)[0] if "." in target else target
+
+    candidates: List[DocumentChunk] = []
+    for c in chunks:
+        c_id = c.doc_id.lower()
+        c_name = c.doc_name.lower()
+        c_stem = c_name.rsplit(".", 1)[0] if "." in c_name else c_name
+        if target and (target == c_id or target == c_name or target_stem == c_stem):
+            candidates.append(c)
+
+    if candidates:
+        if cit_page is not None:
+            for c in candidates:
+                if c.page_number == cit_page:
+                    return c
+        return candidates[0]
+
+    return chunks[0]
+
+
 class LLMProvider:
     """
-    R4 AI Capability with Local-First Strategy Pattern:
-    Supports 100% local Ollama (qwen2.5:7b), Gemini API, or deterministic Mock mode.
+    R4 AI Capability with Strict Provider Selection:
+    Supports local Ollama, cloud Gemini API, deterministic Mock mode, and Offline extractive mode.
+    Never silently routes local Ollama requests to Gemini cloud.
     """
 
     def __init__(self) -> None:
         self._tags_lock = threading.Lock()
         self._tags_cache: Optional[Tuple[float, str, bool, List[str]]] = None
+
+    def active_provider_mode(self) -> str:
+        """Returns canonical active provider mode respecting WORKSPACE_OFFLINE_ONLY."""
+        if os.getenv("WORKSPACE_OFFLINE_ONLY", "false").strip().lower() == "true":
+            return "offline"
+        mode = (settings.llm_provider or "mock").strip().lower()
+        if mode in ("ollama", "gemini", "mock", "offline"):
+            return mode
+        return "mock"
 
     def invalidate_ollama_cache(self) -> None:
         """Clears cached Ollama /api/tags availability and model list."""
@@ -116,15 +181,25 @@ class LLMProvider:
         key = (settings.gemini_api_key or "").strip()
         return bool(key and key != "your_gemini_api_key_here" and len(key) > 10)
 
-    def call_gemini(self, prompt: str, enforce_json: bool = False, temperature: float = 0.1) -> Optional[str]:
+    def call_gemini(
+        self,
+        prompt: str,
+        enforce_json: bool = False,
+        temperature: float = 0.1,
+        *,
+        raise_on_error: bool = False,
+    ) -> Optional[str]:
         """
-        Calls Google Gemini REST API with explicit timeout and safety parameters.
-        Includes automatic fallback across available Flash endpoints (e.g. gemini-flash-lite-latest).
+        Calls Google Gemini REST API using x-goog-api-key header (never URL query parameter).
         """
         if not self.is_gemini_configured():
+            if raise_on_error:
+                raise LLMProviderError(
+                    "PROVIDER_NOT_CONFIGURED",
+                    "Chưa cấu hình Gemini API key hợp lệ. Vui lòng nhập API key hoặc chuyển sang Ollama.",
+                )
             return None
 
-        # Try configured model first, then auto-fallback to active lite/latest variants
         models_to_try = [settings.gemini_model]
         for fallback_m in ["gemini-flash-lite-latest", "gemini-flash-latest"]:
             if fallback_m not in models_to_try:
@@ -141,59 +216,107 @@ class LLMProvider:
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": gen_config,
         }
+        headers = {"x-goog-api-key": settings.gemini_api_key.strip()}
 
+        last_err: Optional[LLMProviderError] = None
         for model_name in models_to_try:
             url = (
                 f"https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{model_name}:generateContent?key={settings.gemini_api_key}"
+                f"{model_name}:generateContent"
             )
             try:
-                resp = httpx.post(url, json=payload, timeout=httpx.Timeout(25.0, connect=3.0))
+                resp = httpx.post(
+                    url,
+                    headers=headers,
+                    json=payload,
+                    timeout=httpx.Timeout(30.0, connect=3.0),
+                )
                 if resp.status_code == 200:
                     data = resp.json()
                     candidates = data.get("candidates", [])
                     if candidates:
                         parts = candidates[0].get("content", {}).get("parts", [])
                         if parts:
-                            return parts[0].get("text", "").strip()
+                            text = str(parts[0].get("text", "")).strip()
+                            if text:
+                                return text
+                    last_err = LLMProviderError(
+                        "PROVIDER_INVALID_RESPONSE",
+                        "Gemini không trả về nội dung hợp lệ cho yêu cầu này.",
+                    )
+                elif resp.status_code in (401, 403):
+                    last_err = LLMProviderError(
+                        "PROVIDER_AUTH_FAILED",
+                        "Gemini API key không hợp lệ hoặc không có quyền truy cập.",
+                    )
+                    break
+                elif resp.status_code == 429:
+                    last_err = LLMProviderError(
+                        "PROVIDER_RATE_LIMITED",
+                        "Gemini đang giới hạn tốc độ hoặc hết quota. Vui lòng thử lại sau.",
+                    )
+                else:
+                    last_err = LLMProviderError(
+                        "PROVIDER_UNAVAILABLE",
+                        f"Dịch vụ Gemini trả lỗi HTTP {resp.status_code}.",
+                    )
+            except httpx.TimeoutException:
+                last_err = LLMProviderError(
+                    "PROVIDER_TIMEOUT",
+                    "Hết thời gian chờ phản hồi từ Gemini. Vui lòng thử lại.",
+                )
+            except httpx.HTTPError:
+                last_err = LLMProviderError(
+                    "PROVIDER_UNAVAILABLE",
+                    "Không kết nối được tới dịch vụ Gemini. Kiểm tra mạng hoặc chuyển sang Ollama.",
+                )
             except Exception:
-                continue
+                last_err = LLMProviderError(
+                    "PROVIDER_INVALID_RESPONSE",
+                    "Không thể đọc phản hồi từ Gemini.",
+                )
+
+        if raise_on_error and last_err is not None:
+            raise last_err
         return None
 
     def get_effective_ollama_model(self) -> str:
         """Resolves the best available local Ollama model using cached /api/tags."""
         online, names = self._fetch_ollama_tags()
         if online and names:
-            # 1. Exact match
             if settings.ollama_model in names:
                 return settings.ollama_model
-            # 2. Check any local qwen3.5 or qwen2.5 variant
             for n in names:
                 if "qwen3.5" in n.lower():
                     return n
             for n in names:
                 if "qwen2.5" in n.lower():
                     return n
-            # 3. Fallback to any qwen model
             for n in names:
                 if "qwen" in n.lower():
                     return n
             return names[0]
         return settings.ollama_model
 
-    def call_ollama(self, prompt: str, enforce_json: bool = False) -> Optional[str]:
+    def call_ollama(
+        self,
+        prompt: str,
+        enforce_json: bool = False,
+        *,
+        raise_on_error: bool = False,
+    ) -> Optional[str]:
         """
-        Calls local Ollama instance with qwen2.5 optimization options:
-        - keep_alive: 30m (keeps model hot in RAM/VRAM)
-        - num_ctx: 3072 (balanced context window without excessive KV-cache)
-        - num_predict: 900 (caps runaway generation)
-        - temperature: 0.1 (strict factual grounding)
-        - top_p: 0.85
-        - repeat_penalty: 1.1
-        - format: json (when requested)
+        Calls local Ollama instance with configured optimization options.
+        When `raise_on_error=True`, never hides connection/timeout/model errors.
         """
         if not self.is_ollama_online():
+            if raise_on_error:
+                raise LLMProviderError(
+                    "PROVIDER_UNAVAILABLE",
+                    "Không kết nối được tới Ollama cục bộ. Vui lòng khởi động Ollama hoặc chủ động chuyển provider.",
+                )
             return None
+
         active_model = self.get_effective_ollama_model()
         payload: Dict[str, Any] = {
             "model": active_model,
@@ -215,77 +338,205 @@ class LLMProvider:
             resp = httpx.post(
                 f"{settings.ollama_base_url.rstrip('/')}/api/generate",
                 json=payload,
-                timeout=httpx.Timeout(60.0, connect=2.0),
+                timeout=httpx.Timeout(120.0, connect=3.0),
             )
             if resp.status_code == 200:
-                return resp.json().get("response", "").strip()
+                text = str(resp.json().get("response", "")).strip()
+                if text:
+                    return text
+                if raise_on_error:
+                    raise LLMProviderError(
+                        "PROVIDER_INVALID_RESPONSE",
+                        "Ollama trả về phản hồi rỗng. Vui lòng thử lại.",
+                    )
+                return None
             self.invalidate_ollama_cache()
+            if raise_on_error:
+                raise LLMProviderError(
+                    "PROVIDER_UNAVAILABLE",
+                    f"Ollama trả lỗi HTTP {resp.status_code} cho model '{active_model}'.",
+                )
+        except LLMProviderError:
+            raise
+        except httpx.TimeoutException:
+            self.invalidate_ollama_cache()
+            if raise_on_error:
+                raise LLMProviderError(
+                    "PROVIDER_TIMEOUT",
+                    "Ollama xử lý quá thời gian chờ. Hãy thử câu hỏi ngắn gọn hơn hoặc giảm số tài liệu.",
+                )
         except Exception:
             self.invalidate_ollama_cache()
+            if raise_on_error:
+                raise LLMProviderError(
+                    "PROVIDER_UNAVAILABLE",
+                    "Mất kết nối với Ollama cục bộ trong lúc tạo câu trả lời.",
+                )
         return None
+
+    def _call_selected_provider(self, prompt: str, enforce_json: bool = False) -> str:
+        """Strictly invokes only the selected provider without cross-provider cloud fallback."""
+        mode = self.active_provider_mode()
+        if mode == "ollama":
+            res = self.call_ollama(prompt, enforce_json=enforce_json, raise_on_error=True)
+            if not res:
+                raise LLMProviderError("PROVIDER_INVALID_RESPONSE", "Ollama không trả về dữ liệu.")
+            return res
+        if mode == "gemini":
+            res = self.call_gemini(prompt, enforce_json=enforce_json, raise_on_error=True)
+            if not res:
+                raise LLMProviderError("PROVIDER_INVALID_RESPONSE", "Gemini không trả về dữ liệu.")
+            return res
+        raise LLMProviderError("PROVIDER_INVALID_CONFIG", f"Provider '{mode}' không hỗ trợ gọi LLM trực tiếp.")
 
     def synthesize_smart_answer(self, query: str, chunks: List[DocumentChunk]) -> str:
         """
-        Synthesizes a clean, user-friendly answer in natural Vietnamese from
-        retrieved document chunks (offline / fallback mode). Always returns str.
+        Extracts verbatim evidence segments directly from retrieved chunks for mock/offline mode.
+        Never uses hardcoded answers by demo filename and explicitly labels offline extracts.
         """
         if not chunks:
             return "Không tìm thấy nội dung liên quan trong các tài liệu hiện có."
 
-        top = chunks[0]
-        q_lower = query.lower()
-
-        # Demo project brief topics (only active when querying Project_Brief.pdf)
-        if "project_brief" in top.doc_name.lower():
-            # Topic 1: Submission package / nộp bài
-            if any(w in q_lower for w in ["submission", "package", "nộp bài", "bàn giao", "deliverable"]):
-                return (
-                    f"Theo tài liệu **{top.doc_name}** (Trang {top.page_number}), **Gói nộp bài (Submission Package)** bao gồm các thành phần bắt buộc:\n\n"
-                    f"- 📄 **01 Báo cáo kỹ thuật (Engineering Report):** Khuyến nghị từ 12–18 trang trình bày kiến trúc phân tầng CSC10014.\n"
-                    f"- 💻 **02 Kho mã nguồn & Demo:** Mã nguồn dự án và kịch bản thực thi trực tiếp.\n"
-                    f"- 🏛️ **03 Hồ sơ kiến trúc (Architecture Pack):** Sơ đồ luồng xử lý và đặc tả thuật toán R2.\n"
-                    f"- 📊 **04 Bộ kiểm thử đánh giá (Evaluation Pack):** Kết quả đối soát và kiểm chứng trích lục tự động."
-                )
-
-            # Topic 2: System requirements / R1 - R5
-            if any(w in q_lower for w in ["requirement", "yêu cầu", "tiêu chí", "r1", "r2", "r3", "r4", "r5"]):
-                return (
-                    f"Dựa trên tài liệu **{top.doc_name}** (Trang {top.page_number}), hệ thống quy định 5 tiêu chuẩn kỹ thuật cốt lõi:\n\n"
-                    f"- **R1 — Problem Boundary:** Giới hạn bài toán và 10 kịch bản ca sử dụng (Use Cases).\n"
-                    f"- **R2 — Deterministic Capability:** Thuật toán đối soát tất định 100% Python thuần (Reconciliation & Citation Verifier).\n"
-                    f"- **R3 — Data Retrieval:** Khả năng truy xuất dữ liệu lai (BM25 + Token Overlap) từ PDF, CSV, TXT.\n"
-                    f"- **R4 — AI Synthesis:** Mô hình ngôn ngữ sinh câu trả lời theo ngữ cảnh có trích dẫn.\n"
-                    f"- **R5 — Routing Orchestration:** Bộ định tuyến luồng xử lý phân tầng và cổng an toàn Safeguard."
-                )
-
-            # Topic 3: Deadline / Hạn chót
-            if any(w in q_lower for w in ["deadline", "hạn chót", "thời hạn", "ngày"]):
-                return (
-                    f"Thông tin trích lục từ **{top.doc_name}** (Trang {top.page_number}):\n\n"
-                    f"Nội dung ghi nhận: *\"{top.text}\"*\n\n"
-                    f"Vui lòng tham khảo bảng Taskboard ở cột bên phải để theo dõi các mốc ngày cụ thể của từng công việc."
-                )
-
-        # General structured synthesis from top retrieved chunks
-        loc_str = f"Trang {top.page_number}"
-        if top.start_line and top.end_line:
-            loc_str += f", Dòng {top.start_line}-{top.end_line}"
-
-        # Present clean paragraphs from top retrieved evidence chunks
-        evidence_sections = []
+        evidence_sections: List[str] = []
         for c in chunks[:2]:
             c_text = c.text.strip()
-            if c_text:
-                c_loc = f"Trang {c.page_number}"
+            if not c_text:
+                continue
+            loc = f"{c.doc_name}, Trang {c.page_number}"
+            if c.start_line and c.end_line:
+                loc += f", Dòng {c.start_line}-{c.end_line}"
+            evidence_sections.append(f"**[{loc}]**:\n{c_text}")
+
+        body = "\n\n".join(evidence_sections) if evidence_sections else chunks[0].text.strip()
+        return f"[Trích đoạn tìm thấy trong nguồn (chế độ ngoại tuyến)]\n\n{body}"
+
+    def generate_grounded_qa_bundle(
+        self,
+        query: str,
+        chunks: List[DocumentChunk],
+        conversation_history: Optional[List[Dict[str, str]]] = None,
+    ) -> GroundedQABundle:
+        """
+        Generates a synthesized answer and grounded citation claims using only the configured provider.
+        Raises LLMProviderError if an active online/local model provider fails or returns invalid JSON.
+        """
+        if not chunks:
+            return GroundedQABundle(answer="", claims=[], abstain=True, provider_used=self.active_provider_mode())
+
+        mode = self.active_provider_mode()
+
+        # Offline / Mock deterministic extraction directly from retrieved chunks (1 claim per top chunk)
+        if mode in ("mock", "offline"):
+            claims: List[GeneratedClaim] = []
+            answer_parts: List[str] = []
+            for c in chunks[:2]:
+                clean_text = c.text.strip()
+                if not clean_text:
+                    continue
+                first_line = next((ln.strip() for ln in clean_text.splitlines() if ln.strip()), clean_text[:160])
+                loc = f"{c.doc_id}, Trang {c.page_number}"
                 if c.start_line and c.end_line:
-                    c_loc += f", Dòng {c.start_line}-{c.end_line}"
-                evidence_sections.append(f"**[{c_loc}]**:\n{c_text}")
+                    loc += f", Dòng {c.start_line}-{c.end_line}"
+                answer_parts.append(f"{clean_text} [{loc}]")
+                claims.append(
+                    GeneratedClaim(
+                        claim_text=clean_text,
+                        cited_doc_id=c.doc_id,
+                        cited_page=c.page_number,
+                        cited_start_line=c.start_line,
+                        cited_end_line=c.end_line,
+                        doc_version=c.doc_version,
+                        doc_hash=c.doc_hash,
+                        evidence_quote=first_line,
+                    )
+                )
+            prefix = "[Trích đoạn tìm thấy trong nguồn (ngoại tuyến)] " if mode == "offline" else ""
+            combined_answer = prefix + "\n\n".join(answer_parts) if answer_parts else ""
+            return GroundedQABundle(
+                answer=combined_answer,
+                claims=claims,
+                abstain=not bool(claims),
+                provider_used=mode,
+                offline_extractive=(mode == "offline"),
+            )
 
-        content_body = "\n\n".join(evidence_sections) if evidence_sections else top.text.strip()
+        prompt = build_qa_prompt(query, chunks, conversation_history)
+        raw_response = self._call_selected_provider(prompt, enforce_json=True)
+        parsed = _safe_parse_json(raw_response)
 
-        return (
-            f"Theo tài liệu **{top.doc_name}** ({loc_str}):\n\n"
-            f"{content_body}"
+        if not parsed or not isinstance(parsed, dict):
+            raise LLMProviderError(
+                "PROVIDER_INVALID_RESPONSE",
+                "Model không trả về JSON đúng cấu trúc yêu cầu. Vui lòng thử lại.",
+            )
+
+        abstain_flag = bool(parsed.get("abstain", False))
+        answer_text = str(parsed.get("answer", "")).strip()
+
+        if abstain_flag:
+            return GroundedQABundle(
+                answer=answer_text,
+                claims=[],
+                abstain=True,
+                provider_used=mode,
+            )
+
+        if not answer_text:
+            raise LLMProviderError(
+                "PROVIDER_INVALID_RESPONSE",
+                "Model trả về câu trả lời trống. Vui lòng thử lại.",
+            )
+
+        raw_cits = parsed.get("citations", [])
+        if not isinstance(raw_cits, list) or not raw_cits:
+            # No citations provided by model -> cannot ground facts; return empty claims so verifier abstains
+            return GroundedQABundle(
+                answer=answer_text,
+                claims=[],
+                abstain=False,
+                provider_used=mode,
+            )
+
+        claims_out: List[GeneratedClaim] = []
+        for cit in raw_cits:
+            if not isinstance(cit, dict):
+                continue
+            raw_doc_id = str(cit.get("doc_id") or "").strip()
+            raw_page = _safe_int(cit.get("page"), -1)
+            matched_chunk = _resolve_chunk_for_citation(
+                raw_doc_id,
+                raw_page if raw_page > 0 else None,
+                chunks,
+            )
+            doc_id = raw_doc_id or matched_chunk.doc_id
+            page = raw_page if raw_page > 0 else matched_chunk.page_number
+            start_l = _safe_int(cit.get("line_start"), matched_chunk.start_line or 1)
+            end_l = _safe_int(cit.get("line_end"), matched_chunk.end_line or start_l)
+            if end_l < start_l:
+                end_l = start_l
+            excerpt = str(cit.get("excerpt") or "").strip()
+            claim_stmt = str(cit.get("claim") or cit.get("statement") or answer_text).strip()
+            section_val = str(cit.get("section") or "").strip() or None
+
+            claims_out.append(
+                GeneratedClaim(
+                    claim_text=claim_stmt,
+                    section=section_val,
+                    cited_doc_id=doc_id,
+                    cited_page=page,
+                    cited_start_line=start_l,
+                    cited_end_line=end_l,
+                    doc_version=matched_chunk.doc_version,
+                    doc_hash=matched_chunk.doc_hash,
+                    evidence_quote=excerpt,
+                )
+            )
+
+        return GroundedQABundle(
+            answer=answer_text,
+            claims=claims_out,
+            abstain=False,
+            provider_used=mode,
         )
 
     def generate_grounded_qa(
@@ -294,260 +545,122 @@ class LLMProvider:
         chunks: List[DocumentChunk],
         conversation_history: Optional[List[Dict[str, str]]] = None,
     ) -> List[GeneratedClaim]:
-        """
-        Generates grounded claims with exact citations and line locators.
-        Uses structured JSON prompting for Ollama qwen2.5:7b / Gemini.
-        Falls back cleanly to deterministic synthesis in offline or mock mode.
-        """
-        if not chunks:
-            return []
-
-        top = chunks[0]
-
-        # 1. Deterministic Mock mode for automated tests
-        if settings.llm_provider == "mock":
-            synth_text = self.synthesize_smart_answer(query, chunks)
-            return [
-                GeneratedClaim(
-                    claim_text=synth_text,
-                    cited_doc_id=top.doc_id,
-                    cited_page=top.page_number,
-                    cited_start_line=top.start_line,
-                    cited_end_line=top.end_line,
-                    doc_version=top.doc_version,
-                    doc_hash=top.doc_hash,
-                    evidence_quote=top.text[:120],
-                )
-            ]
-
-        prompt = build_qa_prompt(query, chunks, conversation_history)
-        raw_response: Optional[str] = None
-
-        # 2. Try Local Ollama if configured
-        if settings.llm_provider == "ollama" and self.is_ollama_online():
-            raw_response = self.call_ollama(prompt, enforce_json=True)
-
-        # 3. Try Gemini API if configured
-        if not raw_response and (settings.llm_provider == "gemini" or self.is_gemini_configured()):
-            raw_response = self.call_gemini(prompt, enforce_json=True)
-
-        # 4. Parse Structured JSON response if available
-        if raw_response:
-            parsed = _safe_parse_json(raw_response)
-            if parsed and isinstance(parsed, dict) and "answer" in parsed:
-                answer_text = str(parsed.get("answer", "")).strip()
-                raw_cits = parsed.get("citations", [])
-
-                claims: List[GeneratedClaim] = []
-                if isinstance(raw_cits, list) and raw_cits:
-                    for cit in raw_cits:
-                        if isinstance(cit, dict):
-                            doc_id = str(cit.get("doc_id", top.doc_id)).strip()
-                            page = int(cit.get("page", top.page_number))
-                            start_l = int(cit.get("line_start", top.start_line or 1))
-                            end_l = int(cit.get("line_end", top.end_line or start_l))
-                            excerpt = str(cit.get("excerpt", "")).strip()
-
-                            claim_stmt = str(cit.get("claim") or cit.get("statement") or answer_text).strip()
-                            claims.append(
-                                GeneratedClaim(
-                                    claim_text=claim_stmt,
-                                    cited_doc_id=doc_id,
-                                    cited_page=page,
-                                    cited_start_line=start_l,
-                                    cited_end_line=end_l,
-                                    doc_version=top.doc_version,
-                                    doc_hash=top.doc_hash,
-                                    evidence_quote=excerpt or top.text[:120],
-                                )
-                            )
-
-                if claims:
-                    return claims
-
-                # If no citations in list, create claim from answer and top chunk
-                return [
-                    GeneratedClaim(
-                        claim_text=answer_text,
-                        cited_doc_id=top.doc_id,
-                        cited_page=top.page_number,
-                        cited_start_line=top.start_line,
-                        cited_end_line=top.end_line,
-                        doc_version=top.doc_version,
-                        doc_hash=top.doc_hash,
-                        evidence_quote=top.text[:120],
-                    )
-                ]
-
-            # If raw response wasn't JSON, use raw text directly
-            if raw_response.strip():
-                return [
-                    GeneratedClaim(
-                        claim_text=raw_response.strip(),
-                        cited_doc_id=top.doc_id,
-                        cited_page=top.page_number,
-                        cited_start_line=top.start_line,
-                        cited_end_line=top.end_line,
-                        doc_version=top.doc_version,
-                        doc_hash=top.doc_hash,
-                        evidence_quote=top.text[:120],
-                    )
-                ]
-
-        # 5. Smart Offline Synthesis Fallback
-        smart_text = self.synthesize_smart_answer(query, chunks)
-        return [
-            GeneratedClaim(
-                claim_text=smart_text,
-                cited_doc_id=top.doc_id,
-                cited_page=top.page_number,
-                cited_start_line=top.start_line,
-                cited_end_line=top.end_line,
-                doc_version=top.doc_version,
-                doc_hash=top.doc_hash,
-                evidence_quote=top.text[:120],
-            )
-        ]
+        """Backward-compatible helper returning only the list of GeneratedClaim objects."""
+        return self.generate_grounded_qa_bundle(query, chunks, conversation_history).claims
 
     def generate_summary(self, doc_name: str, chunks: List[DocumentChunk]) -> str:
         """
-        Generates a comprehensive executive summary using active LLM or deterministic fallback.
+        Generates a document summary strictly using the selected provider.
+        Mock/offline mode produces a deterministic source-only summary without demo templates.
         """
         if not chunks:
             return f"Tài liệu `{doc_name}` hiện chưa có nội dung văn bản nào để tóm tắt."
 
-        prompt = build_summary_prompt(doc_name, chunks)
+        mode = self.active_provider_mode()
+        if mode in ("ollama", "gemini"):
+            prompt = build_summary_prompt(doc_name, chunks)
+            return self._call_selected_provider(prompt, enforce_json=False)
 
-        if settings.llm_provider == "gemini" or self.is_gemini_configured():
-            ans = self.call_gemini(prompt)
-            if ans:
-                return ans
+        # Deterministic offline/mock summary constructed strictly from actual chunks (zero demo hardcoding or invented numbers)
+        sections: List[str] = []
+        seen_pages = set()
+        for c in chunks:
+            if c.page_number in seen_pages and len(sections) >= 4:
+                continue
+            seen_pages.add(c.page_number)
+            lines = [ln.strip() for ln in c.text.splitlines() if ln.strip()]
+            if not lines:
+                continue
+            loc = f"Trang {c.page_number}"
+            if c.start_line and c.end_line:
+                loc += f", Dòng {c.start_line}-{c.end_line}"
+            snippet = " ".join(lines[:3])
+            sections.append(f"- **[{loc}]**: {snippet}")
+            if len(sections) >= 8:
+                break
 
-        if settings.llm_provider == "ollama" and self.is_ollama_online():
-            ans = self.call_ollama(prompt)
-            if ans:
-                return ans
+        first_chunk = chunks[0]
+        intro_lines = [ln.strip() for ln in first_chunk.text.splitlines() if ln.strip()]
+        intro = " ".join(intro_lines[:2]) if intro_lines else first_chunk.text.strip()[:180]
+        first_loc = f"Trang {first_chunk.page_number}"
+        if first_chunk.start_line and first_chunk.end_line:
+            first_loc += f", Dòng {first_chunk.start_line}-{first_chunk.end_line}"
 
-        # Fallback offline structured summary generator
-        is_brief = "project_brief" in doc_name.lower() or ("brief" in doc_name.lower() and "csc10014" in doc_name.lower())
-        is_tasks = "team_tasks" in doc_name.lower()
+        excerpts_str = "\n".join(sections) if sections else "- *Không có đoạn văn bản khả dụng.*"
 
-        if is_brief:
-            return (
-                f"### 📄 Tóm tắt Tài liệu: **{doc_name}**\n\n"
-                f"#### 1. 🎯 Mục tiêu & Tổng quan\n"
-                f"Tài liệu **{doc_name}** là đặc tả đề bài và hướng dẫn kỹ thuật đồ án môn học **CSC10014 (Hệ thống WorkspaceAI)**. "
-                f"Đồ án yêu cầu xây dựng một Trợ lý Không gian làm việc Thông minh với kiến trúc phân tầng kết hợp giữa "
-                f"sức mạnh của mô hình ngôn ngữ lớn (LLM) và các thuật toán đối soát 100% tất định (Deterministic Logic).\n\n"
-                f"#### 2. 📌 Các Yêu cầu Kỹ thuật Cốt lõi (R1 – R5)\n"
-                f"- **R1 — Problem Boundary:** Xác định rõ phạm vi bài toán, đối tượng sử dụng và 10 kịch bản kiểm thử (Use Cases).\n"
-                f"- **R2 — Deterministic Engine:** Thuật toán đối soát Đề bài vs Taskboard và thuật toán xác minh trích dẫn nguyên văn.\n"
-                f"- **R3 — Hybrid Retrieval:** Lập chỉ mục tài liệu đa định dạng (PDF/CSV/TXT) và tìm kiếm BM25 kết hợp Overlap.\n"
-                f"- **R4 — AI Synthesis:** Mô hình ngôn ngữ sinh phản hồi có kiểm chứng và soạn thảo thư theo ngữ cảnh.\n"
-                f"- **R5 — Pipeline & Router:** Cơ chế định tuyến phân luồng rõ ràng, có cổng lọc an toàn Safeguard R7.\n\n"
-                f"#### 3. ⏱️ Mốc Thời hạn & Gói Nộp bài (Submission Package)\n"
-                f"- **01 Báo cáo kỹ thuật (Engineering Report):** Khuyến nghị 12–18 trang.\n"
-                f"- **02 Mã nguồn & Bản Demo hoàn chỉnh:** Kèm tài liệu hướng dẫn chạy cục bộ.\n"
-                f"- **03 Hồ sơ kiến trúc (Architecture Pack) & 04 Bộ đánh giá (Evaluation Pack).**\n\n"
-                f"#### 4. 💡 Lưu ý Quan trọng cho Nhóm Thực hiện\n"
-                f"- Cần tuân thủ nghiêm ngặt nguyên lý *'AI là một thành phần tính toán, không phải là toàn bộ kiến trúc'*.\n"
-                f"- Đảm bảo 100% các tính năng đối soát và phê duyệt gửi email không có lỗ hổng rủi ro."
-            )
-        elif is_tasks:
-            return (
-                f"### 📊 Tóm tắt Dữ liệu: **{doc_name}**\n\n"
-                f"#### 1. 🎯 Tổng quan Danh mục Nhiệm vụ\n"
-                f"Tệp **{doc_name}** lưu trữ danh sách các đầu việc phân công và tiến độ thực tế của nhóm sinh viên thực hiện đồ án.\n\n"
-                f"#### 2. 📌 Thông tin Phân công & Tiến độ\n"
-                f"- Tổng số bản ghi công việc được ghi nhận: **{len(chunks)} nhiệm vụ**.\n"
-                f"- Các thành viên phụ trách chính: Minh, Lan, Hoàng...\n"
-                f"- Các trạng thái công việc: Cần làm (TODO), Đang thực hiện (IN_PROGRESS), Đã hoàn thành (COMPLETED).\n\n"
-                f"#### 3. 💡 Khuyến nghị cho Nhóm Dự án\n"
-                f"- Hãy sử dụng tính năng **'Đối soát Đề bài vs Taskboard'** để phát hiện ngay các nhiệm vụ trễ hạn hoặc xung đột ngày bàn giao!"
-            )
-        else:
-            pages = sorted({c.page_number for c in chunks})
-            page_summary = f"{len(pages)} trang" if len(pages) > 1 else f"1 trang (Trang {pages[0] if pages else 1})"
-            first_chunk_text = chunks[0].text.strip()
-            intro_lines = [l.strip() for l in first_chunk_text.splitlines() if l.strip()]
-            intro = "\n".join(intro_lines[:3]) if intro_lines else first_chunk_text[:200]
+        metric_bullets: List[str] = []
+        date_pat = re.compile(r"\b(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2})\b")
+        num_pat = re.compile(
+            r"\b\d+(?:[–-]\d+)?\s*(?:trang|pages|%|điểm|ngày|tuần|hours|days|MB|GB)\b",
+            re.IGNORECASE,
+        )
+        req_pat = re.compile(r"\b(R[1-9]\d?|REQ-[0-9]+|DELIV-0[1-9])\b", re.IGNORECASE)
+        for c in chunks:
+            matched_segments: List[str] = []
+            for ln in c.text.splitlines():
+                ln_s = ln.strip()
+                if not ln_s:
+                    continue
+                if date_pat.search(ln_s) or num_pat.search(ln_s) or req_pat.search(ln_s):
+                    matched_segments.append(ln_s)
+            if matched_segments:
+                loc = f"Trang {c.page_number}"
+                if c.start_line and c.end_line:
+                    loc += f", Dòng {c.start_line}-{c.end_line}"
+                joined = " ".join(matched_segments[:2])
+                metric_bullets.append(f"- **[{loc}]**: {joined}")
+                if len(metric_bullets) >= 6:
+                    break
 
-            # 1. Extract Key Themes across pages with precise locators
-            excerpts = []
-            seen_locs = set()
-            for c in chunks:
-                if c.page_number not in seen_locs and len(excerpts) < 6:
-                    seen_locs.add(c.page_number)
-                    clean_lines = [l.strip() for l in c.text.splitlines() if len(l.strip()) >= 15]
-                    lead = clean_lines[0] if clean_lines else c.text.strip()[:140]
-                    loc = f"Trang {c.page_number}"
-                    if c.start_line and c.end_line:
-                        loc += f", Dòng {c.start_line}-{c.end_line}"
-                    excerpts.append(f"- **[{loc}]**: {lead}")
+        metrics_str = (
+            "\n".join(metric_bullets)
+            if metric_bullets
+            else f"- **[Trang {first_chunk.page_number}]**: Tài liệu không ghi nhận mốc thời hạn hay chỉ số định lượng rõ rệt trong các đoạn đã đọc."
+        )
 
-            if not excerpts and chunks:
-                top_c = chunks[0]
-                excerpts.append(f"- **[Trang {top_c.page_number}]**: {top_c.text[:140]}")
+        closing_chunk = chunks[-1]
+        closing_lines = [ln.strip() for ln in closing_chunk.text.splitlines() if ln.strip()]
+        takeaway_line = closing_lines[-1] if closing_lines else closing_chunk.text.strip()[:200]
+        closing_loc = f"Trang {closing_chunk.page_number}"
+        if closing_chunk.start_line and closing_chunk.end_line:
+            closing_loc += f", Dòng {closing_chunk.start_line}-{closing_chunk.end_line}"
 
-            excerpts_str = "\n".join(excerpts)
+        prefix = "[Trích xuất ngoại tuyến từ nguồn] " if mode == "offline" else ""
 
-            # 2. Extract Quantitative Metrics, Dates & Requirements via regex
-            full_corpus = " ".join(c.text for c in chunks)
-            dates_found = re.findall(r"\b(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2})\b", full_corpus)
-            numbers_found = re.findall(r"\b\d+(?:[–-]\d+)?\s*(?:trang|pages|%|điểm|ngày|tuần)\b", full_corpus, re.IGNORECASE)
-            req_codes = re.findall(r"\b(R[1-9]\d?|REQ-[0-9]+|DELIV-0[1-9])\b", full_corpus, re.IGNORECASE)
-
-            metrics_list = []
-            if dates_found:
-                metrics_list.append(f"- ⏱️ **Mốc thời hạn ghi nhận:** `{', '.join(sorted(set(dates_found))[:5])}`")
-            if numbers_found:
-                metrics_list.append(f"- 📊 **Chỉ số & Định lượng:** `{', '.join(sorted(set(numbers_found), key=len)[:6])}`")
-            if req_codes:
-                metrics_list.append(f"- 📌 **Các mã tiêu chuẩn / Deliverables:** `{', '.join(sorted(set(req_codes))[:8])}`")
-
-            metrics_str = "\n".join(metrics_list) if metrics_list else "- *Tài liệu không chứa các mốc thời hạn hoặc chỉ số định lượng rõ rệt.*"
-
-            return (
-                f"### 📄 Tóm tắt Toàn diện Tài liệu: **{doc_name}**\n\n"
-                f"#### 1. 🎯 Tổng quan Điều hành & Quy mô (Executive Briefing)\n"
-                f"Tài liệu **{doc_name}** có quy mô **{page_summary}** với **{len(chunks)} phân đoạn văn bản** đã được nạp và đối soát toàn vẹn.\n\n"
-                f"**Nội dung mở đầu trích xuất:**\n"
-                f"> *\"{intro}\"*\n\n"
-                f"#### 2. 📌 Các Trọng tâm Kỹ thuật & Điểm Nhấn Nội dung (Core Themes)\n"
-                f"{excerpts_str}\n\n"
-                f"#### 3. ⏱️ Dữ liệu Định lượng & Mốc Thời hạn (Metrics & Deadlines)\n"
-                f"{metrics_str}\n\n"
-                f"#### 4. 💡 Khuyến nghị Thực thi & Hướng dẫn Tra cứu (Actionable Takeaways)\n"
-                f"- Bấm vào các nút trích dẫn trong câu trả lời ở khung chat để soi chiếu trực tiếp văn bản gốc trong **Evidence Viewer**.\n"
-                f"- Nếu tài liệu có chứa yêu cầu đề bài, bạn có thể chuyển sang tab **'Taskboard & Đối soát'** và bấm *'Trích xuất Yêu cầu từ Tài liệu'* để tự động đối chiếu với bảng công việc nhóm."
-            )
+        return (
+            f"### 📄 {prefix}Tóm tắt Tài liệu: **{doc_name}**\n\n"
+            f"#### 1. 🎯 Tổng quan (Executive Briefing)\n"
+            f"- **[{first_loc}]**: {intro}\n\n"
+            f"#### 2. 📌 Các Nội dung Trọng tâm (Core Themes)\n"
+            f"{excerpts_str}\n\n"
+            f"#### 3. ⏱️ Dữ liệu Định lượng & Mốc Thời hạn (Metrics & Deadlines)\n"
+            f"{metrics_str}\n\n"
+            f"#### 4. 💡 Lưu ý & Hướng dẫn Tra cứu (Takeaways)\n"
+            f"- **[{closing_loc}]**: {takeaway_line}"
+        )
 
     def _generate_email_deterministic(self, query: str, recipient_email: Optional[str] = None) -> Tuple[str, str]:
-        """
-        Pure deterministic email generator – NO LLM required.
-        Parses the user's intent from the query and generates a natural-sounding email.
-        """
+        """Pure deterministic email generator used only in mock/offline modes."""
         q = query.strip()
         q_lower = q.lower()
 
-        # Strip meta-command prefixes ("tạo mail xin...", "soạn thư xin...", etc.)
         core = re.sub(
             r"^(soạn mail|soạn thư|viết mail|viết thư|gửi mail|tạo mail|tạo email|draft email|hãy soạn|hãy viết)\s*",
-            "", q, flags=re.IGNORECASE
+            "",
+            q,
+            flags=re.IGNORECASE,
         ).strip()
         if not core:
             core = q
 
-        # Detect intent
         is_nghi = any(w in q_lower for w in ["nghỉ học", "nghỉ buổi", "xin nghỉ", "vắng", "không đến", "không thể đến"])
         is_benh = any(w in q_lower for w in ["bệnh", "ốm", "sốt", "không khoẻ", "không khỏe", "mệt", "đau"])
         is_xin_phep = any(w in q_lower for w in ["xin phép", "xin phep", "mong thầy", "mong thay"])
         is_bao_cao = any(w in q_lower for w in ["báo cáo", "tiến độ", "progress", "update", "report"])
 
-        # Extract môn học nếu có
         mon_match = re.search(
             r"môn\s+([\w\s]+?)(?:\s+hôm|\s+ngày|\s+buổi|\s+vì|\s+do|$)",
-            q_lower
+            q_lower,
         )
         mon = mon_match.group(1).strip().title() if mon_match else ""
 
@@ -555,23 +668,17 @@ class LLMProvider:
         if recipient_email:
             name_part = recipient_email.split("@")[0]
             if "." in name_part:
-                # e.g. an.nguyen → "thầy/cô Nguyễn"
                 last = name_part.split(".")[-1].title()
                 greeting = f"Dạ thầy/cô {last} ơi"
 
         if is_nghi or is_xin_phep:
-            ly_do = ""
             if is_benh:
                 ly_do = "do hôm nay em bị ốm/sốt, không khoẻ"
             elif "việc cá nhân" in q_lower:
                 ly_do = "do em có việc cá nhân đột xuất"
             else:
-                # extract lý do từ "vì..." hoặc "do..."
                 reason_match = re.search(r"(?:vì|do|bởi vì)\s+(.+?)(?:\.|$)", q_lower)
-                if reason_match:
-                    ly_do = reason_match.group(1).strip()
-                else:
-                    ly_do = "do có việc bận"
+                ly_do = reason_match.group(1).strip() if reason_match else "do có việc bận"
 
             mon_str = f" môn {mon}" if mon else ""
             subject = f"Xin nghỉ học{mon_str}"
@@ -580,7 +687,6 @@ class LLMProvider:
                 f"Em sẽ tự ôn lại bài và bù đắp đầy đủ. "
                 f"Mong thầy/cô thông cảm cho em ạ, em cảm ơn thầy/cô nhiều!"
             )
-
         elif is_bao_cao:
             subject = core[:70] if len(core) <= 70 else core[:70] + "..."
             body = (
@@ -588,9 +694,7 @@ class LLMProvider:
                 f"Em sẽ gửi chi tiết theo yêu cầu của thầy/cô ạ. "
                 f"Mong thầy/cô xem và phản hồi cho em. Em cảm ơn ạ!"
             )
-
         else:
-            # Generic natural fallback
             subject = core[:70] if len(core) <= 70 else core[:70] + "..."
             body = (
                 f"{greeting}, em muốn liên hệ về: {core}. "
@@ -607,67 +711,42 @@ class LLMProvider:
         recipient_email: Optional[str] = None,
     ) -> Tuple[str, str]:
         """
-        Generates a fully dynamic email subject and body from the user's prompt.
-        Uses LLM (Gemini or Ollama) – NO static template fallback.
+        Generates email subject and body strictly using the active provider rule
+        (shared across F1/F2/F3). Never silently leaks local Ollama requests to Gemini cloud.
         """
+        mode = self.active_provider_mode()
+        if mode in ("mock", "offline"):
+            return self._generate_email_deterministic(query, recipient_email)
+
         prompt = build_email_prompt(query, chunks, recipient_email)
 
-        # Markers that indicate the LLM generated the old CSC10014 static template
-        _STATIC_MARKERS = [
-            "Em đại diện nhóm thực hiện đồ án môn học CSC10014",
-            "Nhóm sinh viên thực hiện đồ án CSC10014",
-            "Dựa trên các thông tin đã được tổng hợp trong hồ sơ đồ án",
-            "Chi tiết nội dung yêu cầu:\n",
-        ]
-
-        def _is_static_template(body: str) -> bool:
-            return any(m in body for m in _STATIC_MARKERS)
-
         def _parse_subject_body(text: str) -> Optional[Tuple[str, str]]:
-            """Parse SUBJECT:/BODY: format from LLM output. Reject static templates."""
             if not text:
                 return None
-            # Try SUBJECT:/BODY: format (from build_email_prompt)
             if "SUBJECT:" in text and "BODY:" in text:
                 parts = text.split("BODY:", 1)
                 subj = parts[0].replace("SUBJECT:", "").strip()
                 body = parts[1].strip()
-                if subj and body and not _is_static_template(body):
+                if subj and body:
                     return subj, body
-            # Try Subject:/Body: format (alternative LLM output)
             if "Subject:" in text and "Body:" in text:
                 subj_match = re.search(r"Subject:\s*(.*)", text, re.IGNORECASE)
                 body_match = re.search(r"Body:\s*([\s\S]*)", text, re.IGNORECASE)
                 if subj_match and body_match:
                     subj = subj_match.group(1).strip()
                     body = body_match.group(1).strip()
-                    if subj and body and not _is_static_template(body):
+                    if subj and body:
                         return subj, body
             return None
 
-        # 1. Try Gemini (preferred – usually faster and higher quality)
-        if self.is_gemini_configured():
-            try:
-                resp_text = self.call_gemini(prompt)
-                result = _parse_subject_body(resp_text or "")
-                if result:
-                    return result
-            except Exception:
-                pass
-
-        # 2. Try Ollama
-        if settings.llm_provider == "ollama" and self.is_ollama_online():
-            try:
-                resp_text = self.call_ollama(prompt)
-                result = _parse_subject_body(resp_text or "")
-                if result:
-                    return result
-            except Exception:
-                pass
-
-        # 3. Deterministic fallback – natural email without static CSC10014 template
-        return self._generate_email_deterministic(query, recipient_email)
-
+        resp_text = self._call_selected_provider(prompt, enforce_json=False)
+        parsed = _parse_subject_body(resp_text)
+        if parsed:
+            return parsed
+        raise LLMProviderError(
+            "PROVIDER_INVALID_RESPONSE",
+            "Model không trả về định dạng SUBJECT/BODY hợp lệ cho bản nháp email.",
+        )
 
 
 # Singleton instance for application access

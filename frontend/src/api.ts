@@ -45,7 +45,7 @@ export class ApiError extends Error {
     super(message);
   }
 }
-async function request<T>(
+export async function request<T>(
   path: string,
   options: RequestInit = {},
   workspaceId?: string,
@@ -96,11 +96,30 @@ export type ServerClaim = Partial<CitationClaimRow> & {
   evidence_quote: string;
   thinking?: string;
 };
+export type ConflictPosition = {
+  doc_id: string;
+  doc_version?: string;
+  page: number;
+  line_start?: number;
+  line_end?: number;
+  quote?: string;
+};
+export type AnswerConflict = {
+  topic: string;
+  positions: ConflictPosition[];
+};
 export type ChatResponse = {
   route: RouteType;
   status: string;
   message?: string;
   answer?: string;
+  summary?: string;
+  partial_evidence?: boolean;
+  missing_aspects?: string[];
+  conflicts?: AnswerConflict[];
+  offline_extractive?: boolean;
+  provider_used?: string;
+  error_code?: string;
   grounding_score?: number;
   validated_claims?: ServerClaim[];
   hallucination_flags?: ServerClaim[];
