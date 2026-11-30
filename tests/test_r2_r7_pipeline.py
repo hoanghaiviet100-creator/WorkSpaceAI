@@ -122,14 +122,13 @@ class TestWorkspaceAIPipeline(unittest.TestCase):
         self.assertEqual(route_inj, RouteType.REJECTED_SAFEGUARD)
 
     def test_api_endpoints_and_services(self):
-        from fastapi.testclient import TestClient
-        from backend.main import app
+        from tests.fixture_app import feature_client
         from backend.repositories.workspace_repository import workspace_repository
         from backend.core.config import settings
 
         settings.email_dispatch_mode = "local_mock"
         workspace_repository.seed_demo_workspace()
-        client = TestClient(app)
+        client = feature_client()
 
 
         # 1. Test QA endpoint

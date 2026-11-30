@@ -20,6 +20,8 @@ import { type Task, type EvidenceKey, type Suggestion } from "./data";
 import { Badge, Citation, Notice, Modal } from "./components";
 import {
   TASK_STATUSES,
+  boardStatus,
+  statusFields,
   TaskStatusPill,
   taskLane,
   type BoardLane,
@@ -76,7 +78,7 @@ export default function Tasks({
               .join("")
           : "?",
         due: s.due,
-        status: s.status ?? ("To do" as const),
+        ...statusFields(boardStatus(s)),
         source: s.source,
       })),
     ]);
@@ -98,9 +100,9 @@ export default function Tasks({
   const visible = tasks.filter(
     (t) =>
       (filter === "All members" || t.owner === filter) &&
-      (statusFilter === "All statuses" || t.status === statusFilter),
+      (statusFilter === "All statuses" || boardStatus(t) === statusFilter),
   );
-  const activeTasks = tasks.filter((t) => t.status !== "Archived");
+  const activeTasks = tasks.filter((t) => boardStatus(t) !== "Archived");
   const lanes: BoardLane[] =
     statusFilter !== "All statuses"
       ? [taskLane(statusFilter)]
@@ -108,7 +110,7 @@ export default function Tasks({
           "To do",
           "In progress",
           "Done",
-          ...(visible.some((t) => t.status === "Archived")
+          ...(visible.some((t) => boardStatus(t) === "Archived")
             ? ["Archived" as const]
             : []),
         ];
@@ -150,14 +152,14 @@ export default function Tasks({
                 Project progress <span className="badge">Computed</span>
               </span>
               <strong>
-                {activeTasks.filter((t) => t.status === "Done").length}{" "}
+                {activeTasks.filter((t) => boardStatus(t) === "Done").length}{" "}
                 <span>of {activeTasks.length} active tasks complete</span>
               </strong>
             </div>
             <div className="progress-track">
               <span
                 style={{
-                  width: `${activeTasks.length ? (activeTasks.filter((t) => t.status === "Done").length / activeTasks.length) * 100 : 0}%`,
+                  width: `${activeTasks.length ? (activeTasks.filter((t) => boardStatus(t) === "Done").length / activeTasks.length) * 100 : 0}%`,
                 }}
               />
             </div>
@@ -263,7 +265,10 @@ export default function Tasks({
               >
                 {status === "In progress" ? "Active" : status}
                 <span>
-                  {visible.filter((t) => taskLane(t.status) === status).length}
+                  {
+                    visible.filter((t) => taskLane(boardStatus(t)) === status)
+                      .length
+                  }
                 </span>
               </button>
             ))}
@@ -288,23 +293,23 @@ export default function Tasks({
                   </h2>
                   <span className="small muted">
                     {
-                      visible.filter((t) => taskLane(t.status) === status)
+                      visible.filter((t) => taskLane(boardStatus(t)) === status)
                         .length
                     }
                   </span>
                 </header>
                 <div className="task-stack">
                   {visible
-                    .filter((t) => taskLane(t.status) === status)
+                    .filter((t) => taskLane(boardStatus(t)) === status)
                     .map((t) => (
                       <article
                         className="task-card"
-                        data-status={t.status}
-                        data-lane={taskLane(t.status)}
+                        data-status={boardStatus(t)}
+                        data-lane={taskLane(boardStatus(t))}
                         key={t.id}
                       >
                         <div className="task-card-top">
-                          <TaskStatusPill status={t.status} />
+                          <TaskStatusPill status={boardStatus(t)} />
                           <span className="task-id">
                             {t.id.startsWith("t")
                               ? `WAI-${t.id.slice(1).padStart(2, "0")}`
@@ -371,15 +376,16 @@ export default function Tasks({
                           Move to
                           <select
                             aria-label={`Status of ${t.title}`}
-                            value={t.status}
+                            value={boardStatus(t)}
                             onChange={(e) =>
                               setTasks((ts) =>
                                 ts.map((x) =>
                                   x.id === t.id
                                     ? {
                                         ...x,
-                                        status: e.target
-                                          .value as Task["status"],
+                                        ...statusFields(
+                                          e.target.value as TaskStatus,
+                                        ),
                                         flag:
                                           x.flag === "Overdue" &&
                                           ["Done", "Archived"].includes(
@@ -406,7 +412,9 @@ export default function Tasks({
                         </label>
                       </article>
                     ))}
-                  {!visible.some((t) => taskLane(t.status) === status) && (
+                  {!visible.some(
+                    (t) => taskLane(boardStatus(t)) === status,
+                  ) && (
                     <div className="empty-slot">
                       No tasks{" "}
                       {status === "Done" ? "completed yet" : "in this column"}.
@@ -531,13 +539,23 @@ export default function Tasks({
                 </label>
                 <label className="suggestion-status-field">
                   <span>
-                    Initial status{" "}
-                    <TaskStatusPill status={s.status ?? "To do"} />
+                    Initial status <TaskStatusPill status={boardStatus(s)} />
                   </span>
                   <select
                     aria-label={`Initial status for ${s.title}`}
-                    value={s.status ?? "To do"}
-                    onChange={(e) => update(s.id, "status", e.target.value)}
+                    value={boardStatus(s)}
+                    onChange={(e) =>
+                      setSuggestions((items) =>
+                        items.map((item) =>
+                          item.id === s.id
+                            ? {
+                                ...item,
+                                ...statusFields(e.target.value as TaskStatus),
+                              }
+                            : item,
+                        ),
+                      )
+                    }
                   >
                     {TASK_STATUSES.map((item) => (
                       <option
@@ -619,14 +637,14 @@ export default function Tasks({
             </label>
             <label>
               Status
-              <TaskStatusPill status={editing.status} />
+              <TaskStatusPill status={boardStatus(editing)} />
               <select
                 aria-label="Edit task status"
-                value={editing.status}
+                value={boardStatus(editing)}
                 onChange={(e) =>
                   setEditing({
                     ...editing,
-                    status: e.target.value as TaskStatus,
+                    ...statusFields(e.target.value as TaskStatus),
                     flag:
                       editing.flag === "Overdue" &&
                       ["Done", "Archived"].includes(e.target.value)

@@ -124,6 +124,7 @@ export default function NotebookWorkspace({
   goHome,
   notify,
   tools,
+  accountName,
   onSignIn,
   active,
   fromHome,
@@ -137,6 +138,7 @@ export default function NotebookWorkspace({
   goHome: () => void;
   notify: (message: string) => void;
   tools: ReactNode;
+  accountName?: string;
   onSignIn: () => void;
   active: boolean;
   fromHome: boolean;
@@ -398,8 +400,8 @@ export default function NotebookWorkspace({
             <button
               className="nb-avatar"
               onClick={onSignIn}
-              aria-label="Account · Sign in"
-              title="Guest · Sign in"
+              aria-label={accountName ? "Sign out" : "Account · Sign in"}
+              title={accountName ? `${accountName} · Sign out` : "Guest · Sign in"}
             >
               <UserRound size={19} />
             </button>

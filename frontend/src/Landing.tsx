@@ -150,6 +150,8 @@ type Dialog =
 
 export default function Landing({
   fromNote,
+  accountName,
+  signOut,
   workspaces,
   open,
   create,
@@ -158,6 +160,8 @@ export default function Landing({
   remove,
 }: {
   fromNote: boolean;
+  accountName?: string;
+  signOut?: () => void;
   workspaces: Workspace[];
   open: (id: string) => void;
   create: (name: string, description: string) => void;
@@ -170,8 +174,10 @@ export default function Landing({
     motion: "rise",
     duration: noteTransitionDuration,
   });
-  const [profile, setProfile] = useState(() => readSession(sessionKey));
-  const [prompt, setPrompt] = useState(() => readSession(draftKey));
+  const [demoProfile, setProfile] = useState(() => readSession(sessionKey));
+  const [prompt, setPrompt] = useState(() =>
+    accountName ? "" : readSession(draftKey),
+  );
   const [displayName, setDisplayName] = useState("");
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [mobileMenu, setMobileMenu] = useState(false);
@@ -189,6 +195,7 @@ export default function Landing({
   const picker = useRef<HTMLInputElement>(null);
   const uploadFirst = useRef(false);
   const composer = useRef<HTMLTextAreaElement>(null);
+  const profile = accountName ?? demoProfile;
   const signedIn = !!profile;
   const history = workspaceHistory(workspaces).filter(({ workspace }) =>
     workspace.name
@@ -200,7 +207,7 @@ export default function Landing({
 
   const changePrompt = (value: string) => {
     setPrompt(value);
-    saveSession(draftKey, value);
+    if (!accountName) saveSession(draftKey, value);
   };
   const changeProfile = (value: string) => {
     setProfile(value);
@@ -224,13 +231,16 @@ export default function Landing({
   const acceptFiles = (picked: File[], first = false) => {
     const allowed = picked.filter(
       (file) =>
-        /\.(pdf|docx|pptx|txt|md|csv)$/i.test(file.name) &&
+        (accountName
+          ? /\.(pdf|txt|md|csv)$/i
+          : /\.(pdf|docx|pptx|txt|md|csv)$/i
+        ).test(file.name) &&
         file.size > 0 &&
-        file.size <= 25 * 1024 * 1024,
+        file.size <= (accountName ? 10 : 25) * 1024 * 1024,
     );
     setFileError(
       allowed.length < picked.length
-        ? "Choose supported files between 1 byte and 25 MB."
+        ? `Choose supported files between 1 byte and ${accountName ? 10 : 25} MiB.`
         : "",
     );
     if (first && allowed.length !== picked.length) composer.current?.focus();
@@ -313,7 +323,11 @@ export default function Landing({
                   triggerContent={profile.slice(0, 1).toLocaleUpperCase()}
                   actions={[
                     { label: "Settings", run: () => show("settings") },
-                    { label: "Sign out", run: () => changeProfile("") },
+                    {
+                      label: "Sign out",
+                      run: () =>
+                        accountName ? signOut?.() : changeProfile(""),
+                    },
                   ]}
                 />
               </div>
@@ -446,7 +460,11 @@ export default function Landing({
                     type="file"
                     hidden
                     multiple
-                    accept=".pdf,.docx,.pptx,.txt,.md,.csv"
+                    accept={
+                      accountName
+                        ? ".pdf,.txt,.md,.csv"
+                        : ".pdf,.docx,.pptx,.txt,.md,.csv"
+                    }
                     onChange={(event) => {
                       acceptFiles(
                         Array.from(event.target.files ?? []),
@@ -709,15 +727,17 @@ export default function Landing({
             <button onClick={() => show("terms")}>Terms</button>
             <button onClick={() => show("privacy")}>Privacy</button>
           </nav>
-          <button
-            className="landing-preview-toggle"
-            role="switch"
-            aria-checked={signedIn}
-            aria-label="Preview signed-in experience"
-            onClick={() => changeProfile(signedIn ? "" : "Alex")}
-          >
-            Preview <span>{signedIn ? "Signed in" : "Guest"}</span>
-          </button>
+          {!accountName && (
+            <button
+              className="landing-preview-toggle"
+              role="switch"
+              aria-checked={signedIn}
+              aria-label="Preview signed-in experience"
+              onClick={() => changeProfile(signedIn ? "" : "Alex")}
+            >
+              Preview <span>{signedIn ? "Signed in" : "Guest"}</span>
+            </button>
+          )}
         </footer>
       </div>
 

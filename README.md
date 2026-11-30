@@ -31,9 +31,11 @@ Feature 3 provides human-in-the-loop, cryptographically secured academic and pro
 
 ### Example API Calls & Expected Responses
 
+The hosted API uses a bearer session and an owned workspace. Obtain a token through `POST /api/auth/login` and choose the notebook UUID returned by `GET /api/workspaces`. Set `TOKEN` and `WORKSPACE_ID` for the examples below and use the same workspace UUID in the draft body. The workspace contracts and storage layout are documented in [the integration handoff](docs/WORKSPACE_INTEGRATION.md).
+
 #### 1. Create Email Draft (`POST /api/email/draft`)
 ```bash
-curl -X POST http://localhost:8000/api/email/draft \
+curl -X POST -H "Authorization: Bearer ${TOKEN}" -H "X-Workspace-ID: ${WORKSPACE_ID}" http://localhost:8000/api/email/draft \
   -H "Content-Type: application/json" \
   -d '{
     "workspace_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
@@ -60,7 +62,7 @@ curl -X POST http://localhost:8000/api/email/draft \
 
 #### 2. Approve Snapshot & Lock Hash (`POST /api/email/{draft_id}/approve`)
 ```bash
-curl -X POST http://localhost:8000/api/email/e4b2c1a0-9f3e-4b2c-8d1a-0f3e4b2c8d1a/approve \
+curl -X POST -H "Authorization: Bearer ${TOKEN}" -H "X-Workspace-ID: ${WORKSPACE_ID}" http://localhost:8000/api/email/e4b2c1a0-9f3e-4b2c-8d1a-0f3e4b2c8d1a/approve \
   -H "Content-Type: application/json" \
   -d '{
     "recipients": "instructor@hcmus.edu.vn",
@@ -87,7 +89,7 @@ curl -X POST http://localhost:8000/api/email/e4b2c1a0-9f3e-4b2c-8d1a-0f3e4b2c8d1
 #### 3. Send Approved Email (`POST /api/email/{draft_id}/send`)
 ```bash
 # Use sha256_digest from the approval response (payload_hash for chat drafts).
-curl -X POST "http://localhost:8000/api/email/e4b2c1a0-9f3e-4b2c-8d1a-0f3e4b2c8d1a/send?reviewed_digest=${APPROVED_DIGEST}"
+curl -X POST -H "Authorization: Bearer ${TOKEN}" -H "X-Workspace-ID: ${WORKSPACE_ID}" "http://localhost:8000/api/email/e4b2c1a0-9f3e-4b2c-8d1a-0f3e4b2c8d1a/send?reviewed_digest=${APPROVED_DIGEST}"
 ```
 *Expected JSON Response (HTTP 200):*
 ```json
@@ -103,7 +105,7 @@ curl -X POST "http://localhost:8000/api/email/e4b2c1a0-9f3e-4b2c-8d1a-0f3e4b2c8d
 
 #### 4. Query Audit Log (`GET /api/email/audit-log`)
 ```bash
-curl -X GET "http://localhost:8000/api/email/audit-log?workspace_id=9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
+curl -H "Authorization: Bearer ${TOKEN}" -H "X-Workspace-ID: ${WORKSPACE_ID}" http://localhost:8000/api/email/audit-log
 ```
 *Expected JSON Response (HTTP 200, PII-redacted):*
 ```json

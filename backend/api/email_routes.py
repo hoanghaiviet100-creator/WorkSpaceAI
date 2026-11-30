@@ -20,7 +20,8 @@ from pydantic import BaseModel
 from backend.algorithms.email_state_machine import FSMStateError, SecurityError
 from backend.core.config import settings
 from backend.core.schemas import ApproveDraftRequest, CreateDraftRequest, EmailDraftPayload, EmailDraftRecord
-from backend.services.email_service import DeliveryModeChanged, delivery_mode, email_service
+from backend.services.email_service import DeliveryModeChanged, delivery_mode
+from backend.api.workspace import ScopedEmail
 
 class GenerateEmailRequest(BaseModel):
     prompt: str
@@ -28,7 +29,7 @@ class GenerateEmailRequest(BaseModel):
 router = APIRouter(prefix="/api/email", tags=["Email Reporting & FSM Send Gate"])
 
 @router.post("/generate")
-def generate_email_endpoint(prompt: Optional[str] = None, req: Optional[GenerateEmailRequest] = None):
+def generate_email_endpoint(email_service: ScopedEmail, prompt: Optional[str] = None, req: Optional[GenerateEmailRequest] = None):
     """Generate an email subject and body from a free-form user prompt.
     Creates a real draft record in the FSM repo so it can be approved and sent.
     Accepts prompt via query param or JSON body {prompt: ...}."""
@@ -55,7 +56,7 @@ def get_email_connection():
 
 
 @router.post("/draft", response_model=Union[EmailDraftRecord, Dict[str, Any]])
-def create_draft_endpoint(req: CreateDraftRequest) -> Union[EmailDraftRecord, Dict[str, Any]]:
+def create_draft_endpoint(email_service: ScopedEmail, req: CreateDraftRequest) -> Union[EmailDraftRecord, Dict[str, Any]]:
     """
     POST /api/email/draft
     Creates a new email draft in DRAFT state. Validates recipient format per RFC-5322.
@@ -74,7 +75,7 @@ def create_draft_endpoint(req: CreateDraftRequest) -> Union[EmailDraftRecord, Di
 
 
 @router.get("/{draft_id}/status")
-def draft_status(draft_id: str):
+def draft_status(email_service: ScopedEmail, draft_id: str):
     draft = email_service.draft_repo.get(draft_id)
     if draft is None:
         raise HTTPException(status_code=404, detail="Draft not found.")
@@ -84,6 +85,7 @@ def draft_status(draft_id: str):
 
 @router.post("/{draft_id}/approve", response_model=Union[EmailDraftRecord, EmailDraftPayload])
 def approve_snapshot_endpoint(
+    email_service: ScopedEmail,
     draft_id: str,
     req: Optional[ApproveDraftRequest] = None,
     recipients: Optional[str] = None,
@@ -127,7 +129,7 @@ def approve_snapshot_endpoint(
 
 
 @router.post("/{draft_id}/send", response_model=Dict[str, Any])
-def send_email_endpoint(draft_id: str, reviewed_digest: str) -> Dict[str, Any]:
+def send_email_endpoint(email_service: ScopedEmail, draft_id: str, reviewed_digest: str) -> Dict[str, Any]:
     """
     POST /api/email/{draft_id}/send
     UC-09: Send Email and Track Outcome.
@@ -147,13 +149,17 @@ def send_email_endpoint(draft_id: str, reviewed_digest: str) -> Dict[str, Any]:
 
 
 @router.get("/audit-log", response_model=List[Dict[str, Any]])
-def get_audit_log_endpoint(workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
+def get_audit_log_endpoint(email_service: ScopedEmail, workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
     """
     GET /api/email/audit-log?workspace_id=...
     Retrieves transmission audit trail with snapshot hashes, timestamps, and delivery states.
     PII-protected: Excludes plaintext recipient email addresses and body content.
     """
-    if workspace_id:
+    if email_service.workspace_id is not None:
+        if workspace_id and workspace_id != email_service.workspace_id:
+            raise HTTPException(404, "Workspace not found.")
+        records = email_service.draft_repo.list_all()
+    elif workspace_id:
         records = email_service.draft_repo.list_by_workspace(workspace_id)
     else:
         records = email_service.draft_repo.list_all()
@@ -163,7 +169,7 @@ def get_audit_log_endpoint(workspace_id: Optional[str] = None) -> List[Dict[str,
         entry = {
             "id": getattr(r, "id", None) or getattr(r, "draft_id", ""),
             "draft_id": str(getattr(r, "id", None) or getattr(r, "draft_id", "")),
-            "workspace_id": getattr(r, "workspace_id", None),
+            "workspace_id": email_service.workspace_id or getattr(r, "workspace_id", None),
             "fsm_state": getattr(r, "fsm_state", None) or getattr(r, "state", ""),
             "state": getattr(r, "fsm_state", None) or getattr(r, "state", ""),
             "sha256_digest": getattr(r, "sha256_digest", None) or getattr(r, "payload_hash", None),
@@ -176,6 +182,7 @@ def get_audit_log_endpoint(workspace_id: Optional[str] = None) -> List[Dict[str,
 
 @router.post("/approve/{draft_id}", response_model=Dict[str, Any])
 def approve_email(
+    email_service: ScopedEmail,
     draft_id: str,
     recipient_email: str,
     subject: str,
@@ -203,7 +210,7 @@ def approve_email(
 
 
 @router.post("/studio/{draft_id}/send")
-def send_studio_draft(draft_id: str, reviewed_digest: str, expected_mode: Optional[str] = None):
+def send_studio_draft(email_service: ScopedEmail, draft_id: str, reviewed_digest: str, expected_mode: Optional[str] = None):
     """Studio uses the same reviewed digest and dispatch claim as the main editor."""
     try:
         return email_service.dispatch_email(draft_id, reviewed_digest, expected_mode)

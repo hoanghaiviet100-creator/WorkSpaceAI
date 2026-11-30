@@ -24,3 +24,10 @@ tests/
 report/
 reports/
 .workspace_data/
+
+**/node_modules
+frontend/dist
+workspace-data
+*.sqlite
+*.sqlite3
+**/*.db

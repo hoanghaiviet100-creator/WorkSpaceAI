@@ -5,13 +5,12 @@ from importlib import import_module
 from threading import Barrier
 from unittest.mock import MagicMock, Mock
 
-from fastapi.testclient import TestClient
+from tests.fixture_app import feature_client
 import pytest
 
 from backend.algorithms.email_state_machine import verify_and_lock_for_send
 from backend.core.config import settings
 from backend.core.schemas import DocumentMetadata
-from backend.main import app
 from backend.repositories.draft_repository import DraftRepository
 email_module = import_module("backend.services.email_service")
 email_service = email_module.email_service
@@ -34,7 +33,7 @@ def mailbox(tmp_path, monkeypatch):
     monkeypatch.setattr("smtplib.SMTP", smtp)
     relay = smtp.return_value.__enter__.return_value
     relay.sendmail.return_value = {}
-    return TestClient(app), relay
+    return feature_client(), relay
 
 
 def draft_url(client):

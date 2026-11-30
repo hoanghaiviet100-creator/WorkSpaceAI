@@ -1,3 +1,5 @@
+import type { Task } from "./data";
+import { normalizeTaskStatus } from "./schema";
 import {
   CircleDot,
   CirclePlus,
@@ -97,8 +99,33 @@ export function taskLane(status: TaskStatus): BoardLane {
   if (status === "Done" || status === "Archived") return status;
   return "In progress";
 }
-export function isOpenTask(task: { status: TaskStatus }) {
-  return task.status !== "Done" && task.status !== "Archived";
+type StatusFields = {
+  status?: Task["status"];
+  archived?: boolean;
+  localLabel?: string;
+};
+export function boardStatus(task: StatusFields): TaskStatus {
+  if (task.archived) return "Archived";
+  const local = TASK_STATUSES.find((item) => item.value === task.localLabel);
+  if (local) return local.value;
+  return (
+    {
+      TODO: "To do",
+      IN_PROGRESS: "In progress",
+      REVIEW: "In Review",
+      DONE: "Done",
+    } as const
+  )[task.status ?? "TODO"];
+}
+export function statusFields(value: TaskStatus) {
+  return {
+    status: normalizeTaskStatus(value),
+    archived: value === "Archived",
+    localLabel: value,
+  };
+}
+export function isOpenTask(task: StatusFields) {
+  return !task.archived && task.status !== "DONE";
 }
 export function TaskStatusPill({ status }: { status: TaskStatus }) {
   const item = statusDefinition(status);
