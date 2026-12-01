@@ -97,6 +97,7 @@ def test_prepare_generate_practice_and_non_leak_cycle(tmp_path, monkeypatch):
     set_id = study_set["set_id"]
     assert study_set["release_ready"] is True
     assert study_set["verified_count"] == 3
+    assert study_set["items"][0]["source_locators"][0]["doc_name"] == "concepts.pdf"
     dumped_gen = json.dumps(study_set)
     assert "correct_option_id" not in dumped_gen
     assert "evidence_quote" not in dumped_gen
@@ -133,6 +134,7 @@ def test_prepare_generate_practice_and_non_leak_cycle(tmp_path, monkeypatch):
         assert it["explanation"]
         assert len(it["source_refs"]) >= 1
         assert it["source_refs"][0]["doc_id"] == docs["concepts"].doc_id
+        assert it["source_refs"][0]["doc_name"] == "concepts.pdf"
         assert it["source_refs"][0]["doc_hash"] == docs["concepts"].file_hash
 
     # Idempotent retry works cleanly
@@ -186,6 +188,7 @@ def test_flashcard_flip_next_prev_mastered_and_non_leak(tmp_path, monkeypatch):
         headers=headers,
     )
     assert gen.status_code == 200
+    assert gen.json()["study_set"]["items"][0]["source_locators"][0]["doc_name"] == "concepts.pdf"
     dumped = json.dumps(gen.json()["study_set"])
     assert "evidence_quote" not in dumped
     assert '"back"' not in dumped
@@ -206,6 +209,7 @@ def test_flashcard_flip_next_prev_mastered_and_non_leak(tmp_path, monkeypatch):
     )
     assert flipped.status_code == 200
     assert flipped.json()["revealed"] is True
+    assert flipped.json()["source_refs"][0]["doc_name"] == "concepts.pdf"
     assert flipped.json()["back"]
     assert len(flipped.json()["source_refs"]) >= 1
 
@@ -226,6 +230,54 @@ def test_flashcard_flip_next_prev_mastered_and_non_leak(tmp_path, monkeypatch):
     assert nxt.json()["current_index"] == 1
     assert nxt.json()["revealed"] is False
     assert nxt.json()["back"] is None
+
+
+@pytest.mark.parametrize("model", ["qwen2.5:3b", "qwen3.5:9b"])
+@pytest.mark.parametrize("kind", ["quiz", "flashcards"])
+def test_concepts_pdf_with_mock_ollama_generation(tmp_path, model, kind):
+    app, repo, _ = _build_test_app(tmp_path)
+    path = FIXTURES / "concepts.pdf"
+    doc = DocumentService(repo).ingest_file(path.name, path.read_bytes())["document"]
+    client = TestClient(app)
+    prep = client.post("/api/study/sources/prepare", json={
+        "selected_doc_ids": [doc.doc_id], "study_format": kind, "requested_count": 3,
+    })
+    assert prep.status_code == 200
+    # Select the contextual passage that contains all three definitions.
+    shared = set.intersection(*(set(goal["source_ids"]) for goal in prep.json()["learning_objectives"]))
+    source_id, = shared
+    quiz, cards = samples("concepts", source_id)
+    root, items = ("questions", quiz["questions"][:3]) if kind == "quiz" else ("cards", cards["cards"])
+    stem = "question" if kind == "quiz" else "front"
+    # Controlled failure modes, not a measurement of either real model.
+    items[1][stem] = "Which processing model should every system use?"
+    if model == "qwen2.5:3b":
+        items[2]["explanation" if kind == "quiz" else "back"] = 'Trong quy trình "{title}", sau "{step}".'
+
+    def handler(request):
+        wire = json.loads(request.content)
+        assert request.url.path == "/api/generate"
+        assert wire["model"] == model and wire["stream"] is False
+        assert "Hỏi nghĩa của thuật ngữ" in wire["prompt"] and "{step}" not in wire["prompt"]
+        return httpx.Response(200, json={"model": model, "done": True,
+            "response": json.dumps({root: items}, ensure_ascii=False)})
+
+    adapter = OllamaStudyProvider(model=model, transport=httpx.MockTransport(handler))
+    app.state.study_provider_factory = lambda fmt, style: (SourceContentProvider(adapter, fmt, style=style), "ollama", False)
+    res = client.post("/api/study/sets/generate", json={"kind": kind, "source_ids": [doc.doc_id], "count": 3})
+    assert res.status_code == 200
+    data = res.json()
+    study_set = data["study_set"]
+    assert data["engine"] == "ollama" and not study_set["release_ready"]
+    assert study_set["review_required_count"] == 1
+    assert study_set["verified_count"] == (1 if model == "qwen2.5:3b" else 2)
+    assert ("UNRESOLVED_PLACEHOLDER" in [issue["code"] for issue in data["generation_issues"]]) == (model == "qwen2.5:3b")
+    assert all(it["source_locators"][0]["doc_name"] == path.name for it in study_set["items"])
+    start_url = f"/api/study/sets/{study_set['set_id']}/practice/start"
+    subset = client.post(start_url, json={}).json()
+    assert subset["practice_mode"] == "verified_subset"
+    draft = client.post(start_url, json={"session_id": subset["session_id"], "allow_unverified_review": True}).json()
+    assert draft["practice_mode"] == "unverified_draft" and not draft["is_verified"]
 
 
 def test_review_required_prose_stays_honest_and_subset_or_draft_works(tmp_path):

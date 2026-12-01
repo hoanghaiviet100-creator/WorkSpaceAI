@@ -3,6 +3,7 @@ import type { StudyCitation, StudyConfig, StudyItem, StudySet } from "./study-mo
 
 export type StudySourceLocatorPayload = {
   doc_id: string;
+  doc_name?: string | null;
   doc_version?: string;
   doc_hash?: string;
   page_number: number;
@@ -31,7 +32,7 @@ export type StudySetPublicPayload = {
   workspace_id: string;
   title: string;
   kind: "quiz" | "flashcards";
-  status: "READY" | "PARTIAL" | "REVIEW_REQUIRED" | "ERROR";
+  status: NonNullable<StudySet["backendStatus"]>;
   engine: "ollama" | "gemini" | "mock" | "extractive";
   offline_extractive: boolean;
   release_ready: boolean;
@@ -128,7 +129,7 @@ export function toStudyCitation(
   if (!loc) {
     return {
       docId: fallbackDocId,
-      file: fallbackDocId,
+      file: "Source document",
       page: 1,
       startLine: 1,
       endLine: 1,
@@ -137,7 +138,7 @@ export function toStudyCitation(
   }
   return {
     docId: loc.doc_id,
-    file: loc.doc_id,
+    file: loc.doc_name || "Source document",
     page: loc.page_number || 1,
     startLine: loc.start_line || 1,
     endLine: loc.end_line || loc.start_line || 1,
@@ -160,7 +161,11 @@ export function mapPublicSetToStudySet(
 
   const items: StudyItem[] = payload.items.map((it) => {
     const fb = lastItemsById.get(it.item_id);
-    const primaryLoc = fb?.source_refs?.[0] ?? it.source_locators?.[0];
+    const feedbackRefs = fb?.source_refs.map((ref) => ({
+      ...ref,
+      doc_name: ref.doc_name ?? it.source_locators.find((loc) => loc.doc_id === ref.doc_id)?.doc_name,
+    }));
+    const primaryLoc = feedbackRefs?.[0] ?? it.source_locators?.[0];
     const options = it.options?.map((o) => o.text);
     const optionIds = it.options?.map((o) => o.option_id);
     const correctIndex =
@@ -169,10 +174,7 @@ export function mapPublicSetToStudySet(
       id: it.item_id,
       question: it.prompt,
       answer: fb?.explanation ?? "",
-      topic:
-        primaryLoc?.doc_id
-          ?.replace(/\.[^.]+$/, "")
-          .replace(/[_-]+/g, " ") || "Source concept",
+      topic: primaryLoc?.doc_name || "Source concept",
       citation: toStudyCitation(primaryLoc, payload.source_ids[0] ?? ""),
       options,
       optionIds,
@@ -183,7 +185,7 @@ export function mapPublicSetToStudySet(
       supportStatus: it.support_status,
       supportCode: it.support_code ?? undefined,
       supportMessage: it.support_message ?? undefined,
-      sourceRefs: fb?.source_refs?.map((r) =>
+      sourceRefs: feedbackRefs?.map((r) =>
         toStudyCitation(r, payload.source_ids[0] ?? ""),
       ),
     };
@@ -210,6 +212,7 @@ export function mapPublicSetToStudySet(
   return {
     id: payload.set_id,
     backendSetId: payload.set_id,
+    backendStatus: payload.status,
     practiceSessionId: payload.active_session_id ?? undefined,
     title: payload.title,
     createdAt: payload.created_at,

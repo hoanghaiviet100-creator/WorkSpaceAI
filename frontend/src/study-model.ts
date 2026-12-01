@@ -42,6 +42,7 @@ export type QuizProgress = {
 export type StudySet = {
   id: string;
   backendSetId?: string;
+  backendStatus?: "READY" | "PARTIAL" | "REVIEW_REQUIRED" | "ERROR";
   practiceSessionId?: string;
   title: string;
   createdAt: string;

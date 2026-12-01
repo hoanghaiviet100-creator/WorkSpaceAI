@@ -120,7 +120,11 @@ def test_q02_shared_objectives_and_heading_context_are_identical_for_quiz_and_ca
     for sources, calls in ((quiz_sources, quiz_calls), (card_sources, card_calls)):
         body = json.loads(calls[0].content)
         prompt = body["contents"][0]["parts"][0]["text"]
-        assert "learning_objectives" in prompt and "Cloze là style riêng" in prompt
+        assert '<learning_objectives untrusted="true">' in prompt
+        directions = {"concepts": "Hỏi nghĩa của thuật ngữ", "procedure": "Nêu tên quy trình", "rules": "Nêu tên quy tắc"}
+        for kind, direction in directions.items():
+            assert (direction in prompt) == (kind == topic)
+        assert all(slot not in prompt for slot in ("{title}", "{step}", "{term}", "{definition}", "{___}", "[___]"))
         for goal in sources.learning_objectives:
             assert goal.title in prompt and all(source_id in prompt for source_id in goal.source_ids)
 
@@ -217,12 +221,13 @@ def test_question_and_flashcard_wrong_condition_both_stay_review():
     assert receipt.status == "REVIEW_REQUIRED"
 
 
-def test_cloze_is_explicit_style_and_learning_style_targets_five_and_three():
+def test_cloze_is_explicit_style_for_both_formats():
     _, _, prepared, _, _, _, _ = pipeline()
     evidence = tuple(StudyEvidence(f"S{i}", p.kind.value, p.source_ref) for i, p in enumerate(prepared.passages, 1))
     quiz = build_source_content_prompt(evidence, 5, "quiz")
     cards = build_source_content_prompt(evidence, 3, "flashcards")
-    assert "1 nhớ, 2 hiểu, 2 vận dụng" in quiz and "1 nhớ, 1 hiểu, 1 vận dụng" in cards
+    assert "[___]" not in quiz + cards
+    assert CARD_CLOZE_PREFIX in build_source_content_prompt(evidence, 3, "flashcards", style="cloze")
     assert "ưu tiên dạng điền nguyên văn" not in quiz + cards
     assert "ưu tiên dạng điền nguyên văn" in build_source_content_prompt(evidence, 5, "quiz", style="cloze")
     assert "Điền nguyên văn theo đoạn trích:" in build_source_content_prompt(evidence, 5, "quiz", style="cloze")

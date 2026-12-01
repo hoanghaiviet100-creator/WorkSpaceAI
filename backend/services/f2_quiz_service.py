@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from backend.algorithms.f2_content_support import QUIZ_CLOZE_PREFIX, has_study_placeholder
 from backend.core.f2_quiz_payload import LLMQuizQuestion
 from backend.core.f2_study_schemas import QuizQuestion, QuizSet, StudyFormat, StudySourceSelection
 from backend.providers.f2_quiz_provider import (
@@ -145,6 +146,12 @@ class F2QuizService:
                     correct_option_id=item.correct_option_id, explanation=item.explanation,
                     source_refs=resolve_source_ids(list(item.source_ids), by_id),
                 )
+                if has_study_placeholder(
+                    question.question, question.explanation, *(option.text for option in question.options),
+                    cloze_prefix=QUIZ_CLOZE_PREFIX, style=getattr(provider, "style", None),
+                ):
+                    issues.append(QuizGenerationIssue("UNRESOLVED_PLACEHOLDER", "Đã bỏ mục còn ký hiệu giữ chỗ.", index))
+                    continue
                 key = " ".join(question.question.split()).casefold()
                 if key in seen:
                     issues.append(QuizGenerationIssue("DUPLICATE_QUESTION", "Đã bỏ câu hỏi trùng nội dung.", index))

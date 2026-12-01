@@ -1,5 +1,4 @@
 """Broader source-content prompts over existing HTTP adapters; no fake output."""
-from dataclasses import asdict
 from html import escape
 import json
 
@@ -21,56 +20,39 @@ def build_source_content_prompt(evidence: tuple[StudyEvidence, ...], requested_c
     if style == "learning":
         goals = build_learning_objectives(tuple((e.source_id, e.source_ref.evidence_quote) for e in evidence))
         # IDs/headings are untrusted source-derived data, shared across formats.
-        goal_data = escape(json.dumps([asdict(goal) for goal in goals], ensure_ascii=False), quote=False)
-        remember = max(1, requested_count // 5) if requested_count >= 3 else 1
-        understand = (requested_count - remember + 1) // 2
-        apply = requested_count - remember - understand
-        plan = f"Mục tiêu số lượng tối đa: {remember} nhớ, {understand} hiểu, {apply} vận dụng. "
-        if study_format == "flashcards" and requested_count == 3:
-            plan = "Mục tiêu số lượng tối đa: 1 nhớ, 1 hiểu, 1 vận dụng. "
+        targets = [{"kind": goal.kind, "title": goal.title, "source_ids": goal.source_ids} for goal in goals]
+        goal_data = escape(json.dumps(targets, ensure_ascii=False), quote=False)
+        kinds = {goal.kind for goal in goals}
         instructions = (
-            "\nYêu cầu chất lượng học liệu: Không giới hạn ở cặp term/definition. "
-            "Hãy đọc hiểu các khái niệm, sự kiện, quy tắc, điều kiện, ví dụ và quy trình trong nguồn để viết câu hỏi tự nhiên, đầy đủ ngữ cảnh. "
-            "Câu hỏi phải tự đủ thông tin để trả lời: nêu rõ tên hàm/đối tượng/điều kiện liên quan. "
-            "Không dùng 'this function', 'hàm này', 'đoạn trên' khi chưa xác định chủ thể ngay trong câu hỏi. "
-            "Nếu nguồn thiếu tên/chủ thể cần thiết, bỏ qua nội dung đó thay vì đoán tên từ kiến thức ngoài. "
-            "Ưu tiên câu hỏi hiểu, so sánh hoặc vận dụng thông tin đã được nguồn trình bày rõ; chỉ một đáp án đúng, các phương án nhiễu hợp lý và khác nhau. "
-            "Không tạo câu chỉ chép nguyên văn rồi xóa một chỗ [___]. "
-            "Giải thích vì sao đáp án được chọn phù hợp với nguồn, giữ nguyên điều kiện/phủ định/đơn vị và chỉ dùng source_ids thực sự hỗ trợ. "
-            "Trả đúng JSON Schema đã cấp để web dựng câu hỏi tương tác; câu tự nhiên có thể cần review, không tự tuyên bố VERIFIED. "
-            "Không tự giải bài tập Toán/Lý, tính kết quả mới hoặc chứng minh mệnh đề; phần đó chưa hỗ trợ.\n"
+            "\nChỉ chọn mục tiêu có bằng chứng trong nguồn. Câu hỏi phải tự đủ thông tin. Nêu tên chủ thể thay cho “this function” hoặc “hàm này”, "
+            "giữ nguyên tên, phủ định, điều kiện và đơn vị. Viết câu hoàn chỉnh, không để chỗ trống "
+            "hay ký hiệu giữ chỗ. Nếu thiếu bằng chứng thì trả ít mục hơn. "
+            "Không tự giải bài tập Toán/Lý. Chỉ dùng source_ids hỗ trợ cả đáp án và giải thích.\n"
         )
-        instructions += (
-            "Hai loại học liệu phải bám cùng danh sách mục tiêu dưới đây. Chọn source_ids thực sự chứng minh mục tiêu, không dùng heading đứng riêng làm bằng chứng. "
-            + plan + "Nếu không đủ căn cứ thì trả ít hơn, không tự tạo quy tắc hay dữ kiện nguồn. "
-            "Trong tình huống mới được nêu dữ kiện giả định rõ ràng; quy tắc/thứ tự/cách suy ra phải có trong nguồn. "
-            "Dùng tiền tố Nhớ:, Hiểu: hoặc Vận dụng: để người học nhận biết mục tiêu. Cloze là style riêng, không trộn vào style này.\n"
-            "Các dạng có phép kiểm độc lập hiện có (thay phần {...} bằng dữ liệu nguồn, giữ chủ thể rõ ràng):\n"
-            'Nhớ: Theo tài liệu, "{term}" là gì? -> đáp án {definition}; giải thích: Theo nguồn: {term}: {definition}\n'
-            'Hiểu: Theo hai định nghĩa trong tài liệu, khi phân biệt "{a}" với "{b}", cặp mô tả nào khớp? -> đáp án {a}: {definition_a}; {b}: {definition_b}; '
-            'giải thích: Theo nguồn: {a}: {definition_a}\\n{b}: {definition_b}\n'
-            'Vận dụng: Tình huống "{case}" có đặc điểm "{definition}". Khái niệm nào có định nghĩa khớp đặc điểm này trong tài liệu? -> đáp án {term}; '
-            'giải thích: Tình huống "{case}": {definition}\\nTheo nguồn: {term}: {definition}\n'
-            'Nhớ: Trong quy trình "{title}", bước đầu tiên là gì?\n'
-            'Hiểu: Trong quy trình "{title}", bước nào đứng ngay sau "{step}"? (hoặc ngay trước)\n'
-            'Vận dụng: Trong quy trình "{title}", tình huống "{case}" đã hoàn thành "{step}". Cần thực hiện bước nào tiếp theo?\n'
-            'Vận dụng: Trong quy trình "{title}", tình huống "{case}" cần bắt đầu "{step}". Bước nào phải được hoàn thành ngay trước đó?\n'
-            'Đáp án quy trình lấy nguyên nội dung bước; giải thích: Theo quy trình "{title}": bước {n} là {answer} '
-            '(thêm \\nBước {m} là {given_step} cho câu sau/trước). Không thêm bước chưa có.\n'
-            'Nhớ: Theo quy tắc "{title}", điều kiện nào dẫn đến "{action}"?\n'
-            'Hiểu: Theo quy tắc "{title}", điều kiện nào bảo đảm kết quả "{action}"?\n'
-            'Đáp án là điều kiện đủ đầy đủ; giải thích: Theo quy tắc "{title}": {condition} bảo đảm kết quả "{action}".\n'
-            'Vận dụng: Theo quy tắc "{title}", tình huống "{case}" có dữ kiện: {field} = {new_value}; {field2} = {value2}. Kết quả nào được áp dụng?\n'
-            'Đáp án là kết quả suy ra từ nguồn. Giải thích: Dữ kiện: {same_facts}.\\nÁp dụng: {nguyên văn quy tắc đúng điều kiện}.\\nKết luận: {action}.\n'
-            "Phép kiểm quy tắc hỗ trợ các mệnh đề If ... , then choose ... được ghi rõ trong nguồn, AND và so sánh ngưỡng/nhãn, giữ nguyên đơn vị. "
-            "Đây không phải solver số học. Không biến văn bản không rõ ràng thành quy tắc chắc chắn. "
-            "Các diễn giải ngoài những dạng chứng minh được vẫn có thể tạo để review, không tự VERIFIED.\n"
-        )
-        if study_format == "flashcards":
+        if "concept" in kinds:
             instructions += (
-                "Với Flashcards: front là câu hỏi theo mục tiêu; back gồm đáp án ngắn ở dòng đầu, xuống dòng rồi giải thích đúng mẫu của cùng mục tiêu. "
-                "Giữ back <=60 từ, source_ids hỗ trợ cả hai phần. Chỉ trả root cards/front/back/source_ids theo schema Flashcards, không trả root questions/options.\n"
+                'Hỏi nghĩa của thuật ngữ: mở đầu bằng “Nhớ: Theo tài liệu,”, nêu tên thuật ngữ '
+                'trong dấu ngoặc kép thẳng rồi hỏi “là gì?”. Dùng định nghĩa nguyên văn làm đáp án. '
+                'Giải thích bằng “Theo nguồn:” rồi đến nguyên văn cặp thuật ngữ và định nghĩa.\n'
             )
+            if study_format == "quiz":
+                instructions += "Lấy phương án nhiễu từ định nghĩa của thuật ngữ khác trong nguồn.\n"
+            if sum(goal.kind == "concept" for goal in goals) > 1:
+                instructions += "Có thể yêu cầu phân biệt hai khái niệm dựa trên các định nghĩa đã cho.\n"
+        if "procedure" in kinds:
+            instructions += (
+                "Nêu tên quy trình trong nguồn. Hỏi bước đầu tiên hoặc bước liền trước, liền sau "
+                "một bước cụ thể. Giải thích bằng số thứ tự và nội dung bước nguyên văn.\n"
+            )
+        if "rule" in kinds:
+            instructions += (
+                "Nêu tên quy tắc trong nguồn. Hỏi điều kiện đủ hoặc kết quả áp dụng. "
+                "Đối chiếu từng điều kiện, ngưỡng và đơn vị với nguyên văn quy tắc.\n"
+            )
+        if "source_understanding" in kinds:
+            instructions += "Hỏi một dữ kiện được đoạn trích nêu rõ và giải thích bằng chính dữ kiện đó.\n"
+        if study_format == "flashcards":
+            instructions += "Viết đáp án ở dòng đầu của back, xuống dòng rồi giải thích ngắn gọn.\n"
         return base + instructions + '\n<learning_objectives untrusted="true">' + goal_data + "</learning_objectives>"
     policy = (
         "\nPhạm vi: khái niệm, sự kiện, quy tắc, điều kiện áp dụng, ví dụ và các bước thực hiện đã có trong nguồn. "
@@ -85,13 +67,13 @@ def build_source_content_prompt(evidence: tuple[StudyEvidence, ...], requested_c
     )
     if study_format == "quiz":
         policy += (
-            'Mẫu cloze riêng: question="Điền nguyên văn theo đoạn trích:\\n{ngữ cảnh có [___]}"; '
-            'explanation="Theo đoạn nguồn: {quote được khôi phục}". Chỉ một đáp án khôi phục nguyên văn.\n'
+            'Mẫu cloze riêng: question="Điền nguyên văn theo đoạn trích:"; '
+            'sau tiền tố, xuống dòng rồi viết đoạn có [___]. Bắt đầu explanation bằng "Theo đoạn nguồn: " rồi chép đoạn đã khôi phục. Chỉ một đáp án khôi phục nguyên văn.\n'
         )
     else:
         policy += (
-            'Mẫu tự đối chiếu: front="Hoàn thành nguyên văn theo đoạn trích:\\n{ngữ cảnh có [___]}"; '
-            "back là cụm đã bỏ, ngắn gọn và nguyên văn.\n"
+            'Mẫu tự đối chiếu: front="Hoàn thành nguyên văn theo đoạn trích:"; '
+            "sau tiền tố, xuống dòng rồi viết đoạn có [___]. back là cụm đã bỏ, ngắn gọn và nguyên văn.\n"
         )
     return base + policy
 

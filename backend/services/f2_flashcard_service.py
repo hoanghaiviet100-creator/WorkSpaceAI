@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from backend.algorithms.f2_content_support import CARD_CLOZE_PREFIX, has_study_placeholder
 from backend.algorithms.f2_flashcard_generation import DEFAULT_MAX_BACK_WORDS
 from backend.core.f2_study_schemas import Flashcard, FlashcardDeck, StudyFormat, StudySourceSelection
 from backend.providers.f2_flashcard_provider import (
@@ -133,6 +134,12 @@ class F2FlashcardService:
                     card_id=f"candidate-{index}", front=draft["front"], back=draft["back"],
                     source_refs=resolve_source_ids(draft["source_ids"], by_id),
                 )
+                if has_study_placeholder(
+                    card.front, card.back,
+                    cloze_prefix=CARD_CLOZE_PREFIX, style=getattr(provider, "style", None),
+                ):
+                    issues.append(FlashcardGenerationIssue("UNRESOLVED_PLACEHOLDER", "Đã bỏ mục còn ký hiệu giữ chỗ.", index))
+                    continue
                 if len(card.back.split()) > self.max_back_words:
                     issues.append(FlashcardGenerationIssue("ANSWER_TOO_LONG", "Đã bỏ flashcard có câu trả lời quá dài; không cắt mất nội dung.", index))
                     continue

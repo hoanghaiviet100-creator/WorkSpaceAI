@@ -13,7 +13,7 @@ import json
 from pydantic import ValidationError
 
 from backend.algorithms.f2_content_support import (
-    CARD_CLOZE_PREFIX, QUIZ_CLOZE_PREFIX, learning_question_kind,
+    CARD_CLOZE_PREFIX, QUIZ_CLOZE_PREFIX, has_study_placeholder, learning_question_kind,
     validate_flashcard_content_support, validate_quiz_content_support,
 )
 from backend.core.f2_study_schemas import FlashcardDeck, QuizSet, StudyFormat
@@ -114,10 +114,17 @@ class F2StudyValidationService:
                     continue
                 texts = ((entry.question, entry.explanation, *(option.text for option in entry.options))
                          if model is QuizSet else (entry.front, entry.back))
-                if any(detect_prompt_injection(text)[0] for text in texts):
+                prefix = QUIZ_CLOZE_PREFIX if model is QuizSet else CARD_CLOZE_PREFIX
+                if has_study_placeholder(*texts, cloze_prefix=prefix):
+                    issue = _issue("UNRESOLVED_PLACEHOLDER", "Học liệu còn ký hiệu giữ chỗ; hãy tạo lại.", reject=True)
+                elif any(detect_prompt_injection(text)[0] for text in texts):
+                    issue = _issue("SUSPICIOUS_ITEM_CONTENT", "Học liệu chứa chỉ thị đáng ngờ; hãy tạo lại.", reject=True)
+                else:
+                    issue = None
+                if issue:
                     results.append(StudyItemValidation(
                         item_id=item_id, source_status="MATCHED", support_status="REJECTED",
-                        issues=(_issue("SUSPICIOUS_ITEM_CONTENT", "Học liệu chứa chỉ thị đáng ngờ; hãy tạo lại.", reject=True),),
+                        issues=(issue,),
                     ))
                     continue
                 cited = tuple((aliases[ref], ref.evidence_quote) for ref in entry.source_refs)

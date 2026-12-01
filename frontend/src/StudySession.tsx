@@ -235,6 +235,10 @@ export default function StudySession(props: SessionProps) {
   );
 }
 
+function needsReviewBeforePractice(set: StudySet) {
+  return set.backendStatus === "REVIEW_REQUIRED" || (set.isVerified === false && set.verifiedCount === 0);
+}
+
 function Flashcards({ set, workspaceId, onUpdate, onSource }: SessionProps) {
   const liveBackend = !!(set.backendSetId && workspaceId);
   const scroll = useRef<HTMLDivElement>(null);
@@ -246,8 +250,9 @@ function Flashcards({ set, workspaceId, onUpdate, onSource }: SessionProps) {
     set.practiceSessionId ?? null,
   );
   const [sessionError, setSessionError] = useState<string | null>(null);
-  const [needsDraftConfirm, setNeedsDraftConfirm] = useState(false);
-  const [starting, setStarting] = useState(liveBackend);
+  const requiresReview = needsReviewBeforePractice(set);
+  const [needsDraftConfirm, setNeedsDraftConfirm] = useState(requiresReview);
+  const [starting, setStarting] = useState(liveBackend && !requiresReview);
   const [flight, setFlight] = useState<{
     item: StudyItem;
     back: boolean;
@@ -260,7 +265,7 @@ function Flashcards({ set, workspaceId, onUpdate, onSource }: SessionProps) {
     setSessionError(null);
     setNeedsDraftConfirm(false);
     void startStudyPracticeApi(workspaceId, set.backendSetId, {
-      session_id: allowDraft ? undefined : set.practiceSessionId,
+      session_id: set.practiceSessionId,
       allow_unverified_review: allowDraft,
     })
       .then((res) => {
@@ -293,7 +298,7 @@ function Flashcards({ set, workspaceId, onUpdate, onSource }: SessionProps) {
       })
       .catch((error) => {
         const { code, message } = extractStudyErrorMessage(error);
-        if (code === "RESOURCE_NOT_READY") {
+        if (code === "RESOURCE_NOT_READY" && !allowDraft) {
           setNeedsDraftConfirm(true);
         } else if (code === "SOURCE_CHANGED") {
           onUpdate((c) => ({ ...c, stale: true }));
@@ -306,7 +311,7 @@ function Flashcards({ set, workspaceId, onUpdate, onSource }: SessionProps) {
   };
 
   useEffect(() => {
-    if (!liveBackend) return;
+    if (!liveBackend || requiresReview) return;
     initLiveSession(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [set.backendSetId, workspaceId]);
@@ -430,6 +435,7 @@ function Flashcards({ set, workspaceId, onUpdate, onSource }: SessionProps) {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (
+        needsDraftConfirm ||
         !item ||
         !scroll.current?.getClientRects().length ||
         event.defaultPrevented ||
@@ -656,8 +662,9 @@ function Quiz({ set, workspaceId, onUpdate, onSource, onReview }: SessionProps) 
     set.practiceSessionId ?? null,
   );
   const [sessionError, setSessionError] = useState<string | null>(null);
-  const [needsDraftConfirm, setNeedsDraftConfirm] = useState(false);
-  const [starting, setStarting] = useState(liveBackend && !progress.complete);
+  const requiresReview = needsReviewBeforePractice(set);
+  const [needsDraftConfirm, setNeedsDraftConfirm] = useState(requiresReview);
+  const [starting, setStarting] = useState(liveBackend && !progress.complete && !requiresReview);
   const [submitting, setSubmitting] = useState(false);
 
   const initLiveQuiz = (allowDraft: boolean, forceNewSession = false) => {
@@ -666,7 +673,7 @@ function Quiz({ set, workspaceId, onUpdate, onSource, onReview }: SessionProps) 
     setSessionError(null);
     setNeedsDraftConfirm(false);
     void startStudyPracticeApi(workspaceId, set.backendSetId, {
-      session_id: forceNewSession || allowDraft ? undefined : set.practiceSessionId,
+      session_id: forceNewSession ? undefined : set.practiceSessionId,
       allow_unverified_review: allowDraft,
     })
       .then((res) => {
@@ -681,14 +688,7 @@ function Quiz({ set, workspaceId, onUpdate, onSource, onReview }: SessionProps) 
               question: q.question,
               answer: existing?.answer ?? "",
               topic: existing?.topic ?? "Source concept",
-              citation: existing?.citation ?? {
-                docId: current.config.sourceIds[0] ?? "",
-                file: current.config.sourceIds[0] ?? "",
-                page: 1,
-                startLine: 1,
-                endLine: 1,
-                quote: "",
-              },
+              citation: existing?.citation ?? toStudyCitation(undefined, current.config.sourceIds[0] ?? ""),
               options: q.options.map((o) => o.text),
               optionIds: q.options.map((o) => o.option_id),
               supportStatus: q.support_status,
@@ -710,7 +710,7 @@ function Quiz({ set, workspaceId, onUpdate, onSource, onReview }: SessionProps) 
       })
       .catch((error) => {
         const { code, message } = extractStudyErrorMessage(error);
-        if (code === "RESOURCE_NOT_READY") {
+        if (code === "RESOURCE_NOT_READY" && !allowDraft) {
           setNeedsDraftConfirm(true);
         } else if (code === "SOURCE_CHANGED") {
           onUpdate((c) => ({ ...c, stale: true }));
@@ -723,7 +723,7 @@ function Quiz({ set, workspaceId, onUpdate, onSource, onReview }: SessionProps) 
   };
 
   useEffect(() => {
-    if (!liveBackend || progress.complete) return;
+    if (!liveBackend || progress.complete || requiresReview) return;
     initLiveQuiz(false, !set.practiceSessionId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [set.backendSetId, workspaceId]);
@@ -743,7 +743,11 @@ function Quiz({ set, workspaceId, onUpdate, onSource, onReview }: SessionProps) 
         practiceSessionId: undefined,
         quiz: { order, answers: {}, complete: false },
       }));
-      initLiveQuiz(set.practiceMode === "unverified_draft", true);
+      if (requiresReview) {
+        setNeedsDraftConfirm(true);
+      } else {
+        initLiveQuiz(set.practiceMode === "unverified_draft", true);
+      }
     } else {
       onUpdate((current) => ({
         ...current,
@@ -831,7 +835,7 @@ function Quiz({ set, workspaceId, onUpdate, onSource, onReview }: SessionProps) 
             </p>
             <button
               className="button study-primary"
-              onClick={() => initLiveQuiz(true, true)}
+              onClick={() => initLiveQuiz(true)}
             >
               Open unverified draft
             </button>

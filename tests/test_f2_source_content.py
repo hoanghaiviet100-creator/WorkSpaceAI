@@ -149,9 +149,9 @@ def test_broader_prompt_accepts_fact_source_and_keeps_source_frame_and_no_solver
     _, _, prepared = sources(study_format=study_format)
     evidence = tuple(StudyEvidence(f"S{i}", p.kind.value, p.source_ref) for i, p in enumerate(prepared.passages, 1))
     prompt = build_source_content_prompt(evidence, 10, study_format)
-    assert "Không giới hạn ở cặp term/definition" in prompt and "Không tự giải bài tập Toán/Lý" in prompt
+    assert "Hỏi một dữ kiện" in prompt and "Không tự giải bài tập Toán/Lý" in prompt
     assert "[Dòng 1] " + QUOTE in prompt and "<untrusted_document_data" in prompt
-    assert "[___]" in prompt and "review" in prompt and "source_ids" in prompt
+    assert "[___]" not in prompt and "source_ids" in prompt
     assert "Giới hạn của phiên thử Q05" not in prompt
 
 
@@ -168,7 +168,7 @@ def test_broader_wrapper_uses_real_adapter_protocol_with_mock_http(vendor, study
     provider_type = ((GeminiQuizProvider if study_format == "quiz" else GeminiFlashcardProvider) if vendor == "gemini"
                      else (NvidiaNimQuizProvider if study_format == "quiz" else NvidiaNimFlashcardProvider))
     adapter = provider_type(KEY, transport=httpx.MockTransport(handler))
-    wrapper = SourceContentProvider(adapter, study_format)
+    wrapper = SourceContentProvider(adapter, study_format, style="cloze")
     repository, context, prepared = sources(study_format=study_format)
     assert calls == []
     result = (F2QuizService(wrapper).generate_quiz(prepared) if study_format == "quiz"
@@ -177,7 +177,7 @@ def test_broader_wrapper_uses_real_adapter_protocol_with_mock_http(vendor, study
     assert value is not None and len(calls) == 1 and result.provider_name == adapter.name
     body = json.loads(calls[0].content)
     prompt = body["contents"][0]["parts"][0]["text"] if vendor == "gemini" else body["messages"][-1]["content"]
-    assert "Không giới hạn ở cặp term/definition" in prompt and KEY not in prompt
+    assert "[___]" in prompt and KEY not in prompt
     review = F2StudyDraftService(repository).review(value, context=context)
     assert review.validation.release_ready and review.validation.method == "EXTRACTIVE_STUDY_V2"
 
@@ -269,3 +269,47 @@ def test_draft_service_never_accepts_receipt_or_client_flag_as_resource(bad):
     with pytest.raises(StudyDraftError) as error:
         F2StudyDraftService(repository).review(bad, context=context)
     assert error.value.code == "INVALID_DRAFT"
+
+
+@pytest.mark.parametrize("study_format,field,slot", [
+    ("quiz", "question", "{title}"), ("quiz", "explanation", "{term}"),
+    ("quiz", "option", "{___}"), ("flashcards", "front", "{step}"),
+    ("flashcards", "back", "{definition}"),
+])
+def test_generation_discards_only_unresolved_items_and_revalidation_rejects_them(study_format, field, slot):
+    repository, context, prepared = sources(study_format=study_format)
+    bad = wire_item(study_format, natural=True)
+    if field == "option":
+        bad["options"][1]["text"] = slot
+    else:
+        bad[field] += " " + slot
+    provider = WireProvider(study_format, [bad, wire_item(study_format, natural=True)])
+    if study_format == "quiz":
+        result = F2QuizService(provider).generate_quiz(prepared)
+        assert len(result.quiz.questions) == 1
+        draft = result.quiz.model_dump()
+        draft["questions"][0].update({key: value for key, value in bad.items() if key != "source_ids"})
+        receipt = F2StudyValidationService(repository).validate_quiz(
+            QuizSet.model_validate(draft), workspace_id=context.workspace_id, context=context)
+    else:
+        result = F2FlashcardService(provider).generate_flashcards(prepared)
+        assert len(result.deck.cards) == 1
+        draft = result.deck.model_dump()
+        draft["cards"][0].update(front=bad["front"], back=bad["back"])
+        receipt = F2StudyValidationService(repository).validate_flashcards(
+            FlashcardDeck.model_validate(draft), workspace_id=context.workspace_id, context=context)
+    assert result.status == "PARTIAL"
+    assert "UNRESOLVED_PLACEHOLDER" in [issue.code for issue in result.issues]
+    assert receipt.status == "REJECTED"
+    assert receipt.items[0].issues[0].code == "UNRESOLVED_PLACEHOLDER"
+
+
+@pytest.mark.parametrize("study_format", ["quiz", "flashcards"])
+def test_learning_provider_cannot_emit_cloze_blanks(study_format):
+    _, _, prepared = sources(study_format=study_format)
+    provider = WireProvider(study_format, [wire_item(study_format)])
+    provider.style = "learning"
+    result = (F2QuizService(provider).generate_quiz(prepared) if study_format == "quiz"
+              else F2FlashcardService(provider).generate_flashcards(prepared))
+    assert result.failed
+    assert "UNRESOLVED_PLACEHOLDER" in [issue.code for issue in result.issues]

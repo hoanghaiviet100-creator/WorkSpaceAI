@@ -35,7 +35,7 @@ test("f2-study-api maps server quiz without leaking answer keys prior to submiss
       validation_message: "Verified",
       stale: false,
       config: {},
-      source_ids: ["rules.pdf"],
+      source_ids: ["doc-id"],
       source_snapshot_digest: "a".repeat(64),
       resource_digest: "b".repeat(64),
       item_count: 1,
@@ -56,7 +56,7 @@ test("f2-study-api maps server quiz without leaking answer keys prior to submiss
             { option_id: "B", text: "Reject" },
           ],
           source_locators: [
-            { doc_id: "rules.pdf", page_number: 1, start_line: 1, end_line: 4 },
+            { doc_id: "doc-id", doc_name: "rules.pdf", page_number: 1, start_line: 1, end_line: 4 },
           ],
           support_status: "SUPPORTED",
         },
@@ -64,12 +64,16 @@ test("f2-study-api maps server quiz without leaking answer keys prior to submiss
       created_at: "2026-12-01T00:00:00Z",
       updated_at: "2026-12-01T00:00:00Z",
     },
-    { kind: "quiz", sourceIds: ["rules.pdf"], count: 5, difficulty: "medium", focus: "" },
+    { kind: "quiz", sourceIds: ["doc-id"], count: 5, difficulty: "medium", focus: "" },
   );
 
   assert.equal(mapped.backendSetId, "set-123");
   assert.equal(mapped.engine, "ollama");
   assert.equal(mapped.isVerified, true);
+  assert.equal(mapped.backendStatus, "READY");
+  assert.equal(mapped.items[0].citation.docId, "doc-id");
+  assert.equal(mapped.items[0].citation.file, "rules.pdf");
+  assert.equal(mapped.items[0].topic, "rules.pdf");
   assert.equal(mapped.items[0].correctIndex, undefined);
   assert.equal(mapped.items[0].answer, "");
   assert.deepEqual(mapped.items[0].optionIds, ["A", "B"]);
