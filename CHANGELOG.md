@@ -4,6 +4,17 @@ Tất cả các thay đổi và nâng cấp quan trọng của dự án **Worksp
 
 ---
 
+## Chưa phát hành
+
+- F2 chọn hướng dẫn sinh quiz và flashcard theo mục tiêu tìm thấy trong nguồn. Ollama nhận JSON Schema cho từng loại học liệu. Với quiz chỉ có mục tiêu định nghĩa và ít nhất hai nghĩa khác nhau, các phương án được chọn từ chính các định nghĩa trong nguồn. Backend loại các mục còn biến mẫu trước khi lưu. Phép kiểm định nghĩa chấp nhận câu hỏi thiếu nhãn `Nhớ:` và lời giải nguyên văn đặt trong ngoặc, đồng thời kiểm tra đáp án, lời giải và từng trích dẫn.
+- Citation Study hiển thị tên tài liệu và dùng ID để mở đúng nguồn. Khi mở bộ cần review, Studio chờ người học chọn `Open unverified draft` trước khi bắt đầu phiên.
+
+## Trên main tại `465a56d`
+
+- F1 đối chiếu từng nhận định với trích dẫn. Chat hiển thị phần có bằng chứng, phần thiếu bằng chứng và mâu thuẫn giữa các nguồn.
+- PR #16 nối Studio với API Study để sinh bộ quiz hoặc flashcard, luyện tập và xem trích dẫn. Backend lấy danh tính từ phiên đăng nhập, giới hạn nguồn theo workspace và lưu bộ học cùng phiên luyện tập vào `study.sqlite`.
+- Workspace dùng SQLite để lưu tài khoản, phiên, tài liệu và nháp email. F3 ràng buộc nội dung cùng tệp đính kèm vào bản duyệt và giữ quyền gửi một lần khi có yêu cầu đồng thời.
+
 ## [Unreleased] Roadmap
 - [ ] Tích hợp bộ OCR đa phương thức cục bộ (Surya / PaddleOCR) cho PDF dạng ảnh quét hoàn toàn offline.
 - [ ] Mở rộng Graph RAG: Trích xuất Knowledge Graph liên tài liệu (Entity - Relationship) tăng cường cho đối soát nhiều tầng.
