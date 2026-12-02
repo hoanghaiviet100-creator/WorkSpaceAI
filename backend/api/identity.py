@@ -1,12 +1,16 @@
-from typing import Annotated
+from typing import Annotated, Optional
 import sqlite3
+from urllib.parse import quote
 from uuid import UUID
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Form, Header, HTTPException
+from fastapi.responses import RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
 import re
 
+from backend.core.config import settings
 from backend.repositories import account_repository as accounts
+from backend.services import oauth_service
 
 router = APIRouter(prefix="/api")
 bearer = HTTPBearer(auto_error=False)
@@ -65,7 +69,109 @@ def login(req: Credentials):
 
 @router.get("/auth/me")
 def me(user: User):
-    return {"id": user["id"], "name": user["name"]}
+    return {
+        "id": user["id"],
+        "name": user["name"],
+        "email": user.get("email", ""),
+        "auth_providers": accounts.user_auth_providers(user["id"]),
+        "gmail_send_authorized": accounts.user_has_gmail_send(user["id"]),
+    }
+
+
+@router.get("/auth/providers")
+def auth_providers():
+    return oauth_service.oauth_providers_status()
+
+
+def _oauth_callback_url(provider: str) -> str:
+    return f"{settings.oauth_backend_url.rstrip('/')}/api/auth/oauth/{provider}/callback"
+
+
+def _frontend_error_redirect(message: str) -> RedirectResponse:
+    base = settings.oauth_frontend_url.rstrip("/")
+    return RedirectResponse(url=f"{base}/#auth_error={quote(message)}", status_code=302)
+
+
+def _complete_oauth_callback(
+    provider: str,
+    code: Optional[str],
+    state: Optional[str],
+    error: Optional[str],
+    user_json: Optional[str] = None,
+) -> RedirectResponse:
+    if error:
+        return _frontend_error_redirect(f"{provider.title()} sign-in failed: {error}")
+    if not code or not state:
+        return _frontend_error_redirect(f"{provider.title()} sign-in was cancelled or incomplete.")
+    saved_state = accounts.consume_oauth_state(state, provider)
+    if saved_state is None:
+        return _frontend_error_redirect("Sign-in session expired. Please try again.")
+    try:
+        profile = oauth_service.exchange_code_and_fetch_profile(
+            provider=provider,
+            code=code,
+            callback_url=_oauth_callback_url(provider),
+            user_json=user_json,
+        )
+        account_id = accounts.find_or_create_oauth_account(
+            provider=provider,
+            provider_user_id=profile.provider_user_id,
+            email=profile.email,
+            name=profile.name,
+        )
+        if provider == "google" and profile.access_token:
+            accounts.save_oauth_token(
+                account_id=account_id,
+                provider="google",
+                access_token=profile.access_token,
+                refresh_token=profile.refresh_token,
+                scope=profile.scope,
+                expires_at=profile.expires_at,
+                sender_email=profile.email,
+            )
+        session_token = accounts.issue_session(account_id, remember=bool(saved_state["remember"]))
+        gmail_send = "1" if accounts.user_has_gmail_send(account_id) else "0"
+        base = settings.oauth_frontend_url.rstrip("/")
+        return RedirectResponse(
+            url=f"{base}/#oauth_token={quote(session_token)}&provider={quote(provider)}&gmail_send={gmail_send}",
+            status_code=302,
+        )
+    except Exception as exc:
+        return _frontend_error_redirect(str(exc) or f"{provider.title()} sign-in could not be completed.")
+
+
+@router.get("/auth/oauth/{provider}/start")
+def oauth_start(provider: str, remember: bool = True):
+    if provider not in oauth_service.SUPPORTED_PROVIDERS:
+        raise HTTPException(404, "Unsupported OAuth provider.")
+    status = oauth_service.oauth_providers_status()
+    if not status.get(provider, {}).get("configured"):
+        return _frontend_error_redirect(f"{provider.title()} sign-in is not configured on this server.")
+    state = accounts.create_oauth_state(provider, remember=remember)
+    url = oauth_service.build_authorize_url(provider, state, _oauth_callback_url(provider))
+    return RedirectResponse(url=url, status_code=302)
+
+
+@router.get("/auth/oauth/{provider}/callback")
+def oauth_callback_get(
+    provider: str,
+    code: Optional[str] = None,
+    state: Optional[str] = None,
+    error: Optional[str] = None,
+):
+    if provider not in oauth_service.SUPPORTED_PROVIDERS:
+        raise HTTPException(404, "Unsupported OAuth provider.")
+    return _complete_oauth_callback(provider, code, state, error)
+
+
+@router.post("/auth/oauth/apple/callback")
+def oauth_callback_apple(
+    code: Optional[str] = Form(default=None),
+    state: Optional[str] = Form(default=None),
+    error: Optional[str] = Form(default=None),
+    user: Optional[str] = Form(default=None),
+):
+    return _complete_oauth_callback("apple", code, state, error, user_json=user)
 
 
 @router.post("/auth/logout")
