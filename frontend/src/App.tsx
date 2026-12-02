@@ -499,6 +499,7 @@ export default function App({
             fromHome={contentRoute.fromHome === true}
             tools={displayTools}
             accountName={account?.name}
+            gmailSendAuthorized={account?.gmail_send_authorized}
             onSignIn={() => openAuth("signin")}
             goHome={goHome}
             notify={setNotice}

@@ -47,6 +47,7 @@ export default function EmailWorkspace({
   onSelect,
   launch,
   clearLaunch,
+  gmailSendAuthorized,
 }: {
   workspace: Workspace;
   update: (fn: (workspace: Workspace) => Workspace) => void;
@@ -56,6 +57,7 @@ export default function EmailWorkspace({
   onSelect: (id: string | null) => void;
   launch: StudioConfig | null;
   clearLaunch: () => void;
+  gmailSendAuthorized?: boolean;
 }) {
   const [config, setConfig] = useState<StudioConfig | null>(null);
   const [renaming, setRenaming] = useState<StudioResult | null>(null);
@@ -239,7 +241,7 @@ export default function EmailWorkspace({
                 >
                   <Mail size={20} />
                   <strong>Draft email</strong>
-                  <span>Draft an email from selected sources</span>
+                  <span>Draft an email with optional sources</span>
                 </button>
                 <button
                   className="icon-button nb-tool-edit"
@@ -502,18 +504,20 @@ export default function EmailWorkspace({
                     ))}
                   </div>
                 )}
-                <div className="nb-result-source-list">
-                  <strong>Sources used for this draft</strong>
-                  {selected.sourceSnapshot.map((source) => (
-                    <span key={source.id}>
-                      <FileText size={13} />
-                      {source.name}
-                      {!workspace.sources.some(
-                        (current) => current.id === source.id,
-                      ) && " · removed from the library"}
-                    </span>
-                  ))}
-                </div>
+                {!!selected.sourceSnapshot.length && (
+                  <div className="nb-result-source-list">
+                    <strong>Sources used for this draft</strong>
+                    {selected.sourceSnapshot.map((source) => (
+                      <span key={source.id}>
+                        <FileText size={13} />
+                        {source.name}
+                        {!workspace.sources.some(
+                          (current) => current.id === source.id,
+                        ) && " · removed from the library"}
+                      </span>
+                    ))}
+                  </div>
+                )}
                 {selected.draft ? (
                   <button
                     className="button nb-primary-action"
@@ -548,7 +552,7 @@ export default function EmailWorkspace({
                       })
                     }
                   >
-                    Regenerate draft from sources
+                    Regenerate draft
                   </button>
                 )}
               </>
@@ -566,12 +570,23 @@ export default function EmailWorkspace({
             }}
           >
             <p>
-              Using{" "}
-              <strong>
-                {sources.length} selected{" "}
-                {sources.length === 1 ? "source" : "sources"}
-              </strong>
-              . Review and approve the draft before sending.
+              {sources.length ? (
+                <>
+                  Using{" "}
+                  <strong>
+                    {sources.length} selected{" "}
+                    {sources.length === 1 ? "source" : "sources"}
+                  </strong>{" "}
+                  as optional context. Review and approve the draft before
+                  sending.
+                </>
+              ) : (
+                <>
+                  No sources selected — drafting from your prompt only
+                  (citations are optional). Review and approve the draft before
+                  sending.
+                </>
+              )}
             </p>
             <label>
               Result title
@@ -643,20 +658,11 @@ export default function EmailWorkspace({
                 </select>
               </label>
             </div>
-            {!sources.length && (
-              <p className="nb-inline-warning">
-                Select at least one ready source in Sources.
-              </p>
-            )}
             <div className="modal-actions">
               <DialogCancel />
               <button
                 className="button primary"
-                disabled={
-                  !sources.length ||
-                  !settings.goal.trim() ||
-                  !apiFor(workspace.id)
-                }
+                disabled={!settings.goal.trim() || !apiFor(workspace.id)}
               >
                 <Mail size={16} />
                 Create{" "}
@@ -729,6 +735,7 @@ export default function EmailWorkspace({
             draft={selected.draft}
             sources={workspace.sources}
             workspaceId={workspace.id}
+            gmailSendAuthorized={gmailSendAuthorized}
             onEvidence={onEvidence}
             notify={notify}
             onChange={(draft) => {

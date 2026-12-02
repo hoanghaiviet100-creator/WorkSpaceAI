@@ -57,6 +57,11 @@ export function clearSession() {
   sessionStorage.removeItem(tokenKey);
   token = null;
 }
+export function setSessionToken(nextToken: string, remember = true) {
+  clearSession();
+  token = nextToken;
+  (remember ? localStorage : sessionStorage).setItem(tokenKey, nextToken);
+}
 export async function authenticate(
   mode: "signin" | "signup",
   fields: { email: string; password: string; name: string; remember: boolean },
@@ -65,12 +70,26 @@ export async function authenticate(
     mode === "signup" ? "/auth/register" : "/auth/login",
     json(fields),
   );
-  clearSession();
-  token = result.token;
-  (fields.remember ? localStorage : sessionStorage).setItem(tokenKey, token);
+  setSessionToken(result.token, fields.remember);
 }
 export const signOut = () => request("/auth/logout", json({}));
-export const whoAmI = () => request<{ id: string; name: string }>("/auth/me");
+export const whoAmI = () =>
+  request<{
+    id: string;
+    name: string;
+    email?: string;
+    auth_providers?: string[];
+    gmail_send_authorized?: boolean;
+  }>("/auth/me");
+export type OAuthProvidersStatus = {
+  google: { configured: boolean };
+  facebook: { configured: boolean };
+  apple: { configured: boolean };
+};
+export const getOAuthProviders = () =>
+  request<OAuthProvidersStatus>("/auth/providers");
+export const oauthStartUrl = (provider: "google" | "facebook" | "apple") =>
+  `${apiConfig.base}/auth/oauth/${provider}/start`;
 export type StoredNote = { note: Workspace; revision: number };
 export const listNotes = () => request<StoredNote[]>("/workspaces");
 export const createNote = (note: Workspace) =>

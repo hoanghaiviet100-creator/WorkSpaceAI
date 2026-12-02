@@ -1,12 +1,25 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, ArrowRight, Eye, EyeOff, Info } from "lucide-react";
-import { authenticate } from "./api";
+import {
+  authenticate,
+  getOAuthProviders,
+  oauthStartUrl,
+  type OAuthProvidersStatus,
+} from "./api";
 import { Brand, ThemeControl } from "./components";
 
 export type AuthMode = "signin" | "signup" | "reset";
-type Provider = "Google" | "Microsoft" | "Apple";
+type Provider = "Google" | "Facebook" | "Apple";
+type ProviderKey = "google" | "facebook" | "apple";
 type FieldErrors = Partial<Record<"name" | "email" | "password", string>>;
 type Feedback = { scope: "provider" | "form"; title: string; detail: string };
+
+const PROVIDER_ENV_HINTS: Record<ProviderKey, string> = {
+  google: "Configure GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET on the backend.",
+  facebook: "Configure FACEBOOK_APP_ID and FACEBOOK_APP_SECRET on the backend.",
+  apple:
+    "Configure APPLE_CLIENT_ID, APPLE_TEAM_ID, APPLE_KEY_ID, and APPLE_PRIVATE_KEY on the backend.",
+};
 
 const copy = {
   signin: {
@@ -34,6 +47,7 @@ export default function Auth({
   onHome,
   onPreview,
   onAuthenticated,
+  initialError,
 }: {
   mode: AuthMode;
   onModeChange: (mode: AuthMode) => void;
@@ -41,6 +55,7 @@ export default function Auth({
   onHome: () => void;
   onPreview: () => void;
   onAuthenticated?: () => Promise<void>;
+  initialError?: string;
 }) {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
@@ -49,7 +64,17 @@ export default function Auth({
   const [busy, setBusy] = useState(false);
   const [remember, setRemember] = useState(false);
   const [errors, setErrors] = useState<FieldErrors>({});
-  const [feedback, setFeedback] = useState<Feedback | null>(null);
+  const [providersStatus, setProvidersStatus] =
+    useState<OAuthProvidersStatus | null>(null);
+  const [feedback, setFeedback] = useState<Feedback | null>(() =>
+    initialError
+      ? {
+          scope: "provider",
+          title: "Sign-in could not be completed.",
+          detail: initialError,
+        }
+      : null,
+  );
   const heading = useRef<HTMLHeadingElement>(null);
   const form = useRef<HTMLFormElement>(null);
   const feedbackRef = useRef<HTMLDivElement>(null);
@@ -60,13 +85,25 @@ export default function Auth({
     setPassword("");
     setShowPassword(false);
     setErrors({});
-    setFeedback(null);
+    if (!initialError) setFeedback(null);
     heading.current?.focus({ preventScroll: true });
     document.title = `${copy[mode].title} · WorkspaceAI`;
     return () => {
       document.title = "WorkspaceAI";
     };
-  }, [mode]);
+  }, [mode, initialError]);
+  useEffect(() => {
+    if (!onAuthenticated) return;
+    let cancelled = false;
+    void getOAuthProviders()
+      .then((status) => {
+        if (!cancelled) setProvidersStatus(status);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [onAuthenticated]);
   useEffect(() => {
     if (feedback) feedbackRef.current?.scrollIntoView({ block: "nearest" });
   }, [feedback]);
@@ -76,11 +113,24 @@ export default function Auth({
     setFeedback(null);
   };
   const providerSignIn = (provider: Provider) => {
-    setFeedback({
-      scope: "provider",
-      title: `${provider} sign-in is not available in this preview.`,
-      detail: "You can explore the demo while accounts are being connected.",
-    });
+    if (!onAuthenticated) {
+      setFeedback({
+        scope: "provider",
+        title: `${provider} sign-in is not available in this preview.`,
+        detail: "You can explore the demo while accounts are being connected.",
+      });
+      return;
+    }
+    const key = provider.toLowerCase() as ProviderKey;
+    if (providersStatus && !providersStatus[key]?.configured) {
+      setFeedback({
+        scope: "provider",
+        title: `${provider} sign-in is not configured yet.`,
+        detail: PROVIDER_ENV_HINTS[key],
+      });
+      return;
+    }
+    window.location.href = oauthStartUrl(key);
   };
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -181,14 +231,14 @@ export default function Auth({
               </p>
             )}
             {feedback?.scope === "provider" && message}
-            {!onAuthenticated && mode !== "reset" && (
+            {mode !== "reset" && (
               <>
                 <div
                   className="auth-providers"
                   role="group"
                   aria-label="Sign-in methods"
                 >
-                  {(["Google", "Microsoft", "Apple"] as const).map(
+                  {(["Google", "Facebook", "Apple"] as const).map(
                     (provider) => (
                       <button
                         type="button"
@@ -197,15 +247,17 @@ export default function Auth({
                         onClick={() => providerSignIn(provider)}
                       >
                         <ProviderIcon provider={provider} />
-                        <span>
-                          {provider === "Microsoft"
-                            ? "Sign in with Microsoft"
-                            : `Continue with ${provider}`}
-                        </span>
+                        <span>{`Continue with ${provider}`}</span>
                       </button>
                     ),
                   )}
                 </div>
+                {onAuthenticated && (
+                  <p className="auth-field-hint" style={{ marginTop: 10 }}>
+                    Google sign-in requests one-time Gmail send permission for
+                    Feature 3.
+                  </p>
+                )}
                 <div className="auth-divider">
                   <span>or use your email</span>
                 </div>
@@ -448,13 +500,13 @@ function ProviderIcon({ provider }: { provider: Provider }) {
         />
       </svg>
     );
-  if (provider === "Microsoft")
+  if (provider === "Facebook")
     return (
       <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
-        <path fill="#F25022" d="M1 1h10.5v10.5H1z" />
-        <path fill="#7FBA00" d="M12.5 1H23v10.5H12.5z" />
-        <path fill="#00A4EF" d="M1 12.5h10.5V23H1z" />
-        <path fill="#FFB900" d="M12.5 12.5H23V23H12.5z" />
+        <path
+          fill="#1877F2"
+          d="M24 12.073c0-6.627-5.373-12-12-12s-12 5.373-12 12c0 5.99 4.388 10.954 10.125 11.854v-8.385H7.078v-3.47h3.047V9.43c0-3.007 1.792-4.669 4.533-4.669 1.312 0 2.686.235 2.686.235v2.953H15.83c-1.491 0-1.956.925-1.956 1.874v2.25h3.328l-.532 3.47h-2.796v8.385C19.612 23.027 24 18.062 24 12.073Z"
+        />
       </svg>
     );
   // Apple mark from Simple Icons (CC0); provider trademarks belong to Apple.

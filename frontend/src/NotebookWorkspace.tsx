@@ -125,6 +125,7 @@ export default function NotebookWorkspace({
   notify,
   tools,
   accountName,
+  gmailSendAuthorized,
   onSignIn,
   active,
   fromHome,
@@ -139,6 +140,7 @@ export default function NotebookWorkspace({
   notify: (message: string) => void;
   tools: ReactNode;
   accountName?: string;
+  gmailSendAuthorized?: boolean;
   onSignIn: () => void;
   active: boolean;
   fromHome: boolean;
@@ -668,6 +670,7 @@ export default function NotebookWorkspace({
             onSelect={setResultId}
             launch={launch}
             clearLaunch={() => setLaunch(null)}
+            gmailSendAuthorized={gmailSendAuthorized}
           />
         </Modal>
       )}
