@@ -48,8 +48,6 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
-      ollama:
-        condition: service_healthy
       redis:
         condition: service_healthy
     restart: unless-stopped
@@ -113,8 +111,6 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
-      ollama:
-        condition: service_healthy
       redis:
         condition: service_healthy
     healthcheck:

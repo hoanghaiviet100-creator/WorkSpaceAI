@@ -562,8 +562,12 @@ def test_rq_study_queue_idempotent_enqueue_and_health(monkeypatch):
         staticmethod(lambda connection=None: [_DummyWorker(["study"]), _DummyWorker(["other"])]),
     )
 
+    from rq.job import validate_job_id
+
     q = sq_mod.RQStudyQueue("redis://redis:6379/0", job_timeout_seconds=480)
-    assert q.enqueue_study_job("ws-1", "job-1") == "study:ws-1:job-1"
+    rq_id_1 = q.enqueue_study_job("ws-1", "job-1")
+    validate_job_id(rq_id_1)
+    assert rq_id_1 == "study_ws-1_job-1"
     assert sum(len(inst.enqueued) for inst in _DummyQueue.instances) == 0
 
     h = q.health()
@@ -578,11 +582,13 @@ def test_rq_study_queue_idempotent_enqueue_and_health(monkeypatch):
     # 2. Stale failed RQ record while SQLite reclaimed PENDING -> deleted then freshly enqueued
     stale_failed = _DummyJob("failed")
     monkeypatch.setattr(sq_mod.Job, "fetch", staticmethod(lambda rq_id, connection=None: stale_failed))
-    assert q.enqueue_study_job("ws-1", "job-2") == "study:ws-1:job-2"
+    rq_id_2 = q.enqueue_study_job("ws-1", "job-2")
+    validate_job_id(rq_id_2)
+    assert rq_id_2 == "study_ws-1_job-2"
     assert stale_failed.deleted is True
     assert len(_DummyQueue.instances[-1].enqueued) == 1
     _fn, args, kwargs = _DummyQueue.instances[-1].enqueued[0]
     assert args == ("ws-1", "job-2")
-    assert kwargs["job_id"] == "study:ws-1:job-2"
+    assert kwargs["job_id"] == "study_ws-1_job-2"
     assert kwargs["job_timeout"] == 480
 

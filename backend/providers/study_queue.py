@@ -10,6 +10,7 @@ remain unchanged.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Protocol
 
 from redis import Redis
@@ -153,7 +154,7 @@ class RQStudyQueue:
         attempt ended in `failed`/`stopped`/`canceled`/`finished` while SQLite reclaimed the
         job to `PENDING`, the stale RQ job record is cleared before re-enqueueing.
         """
-        rq_job_id = f"study:{workspace_id}:{job_id}"
+        rq_job_id = re.sub(r"[^A-Za-z0-9_-]", "_", f"study_{workspace_id}_{job_id}")
         try:
             conn = self._connection()
             try:
