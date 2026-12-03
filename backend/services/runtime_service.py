@@ -2,6 +2,7 @@ import os
 from typing import Any, Dict
 from backend.core.config import settings
 from backend.providers.llm_provider import llm_provider
+from backend.providers.study_queue import get_default_study_queue
 
 
 class RuntimeService:
@@ -29,6 +30,7 @@ class RuntimeService:
             "saved_locally": True,
             "offline_only": offline_only,
             "gemini_scope": "feature1",
+            "study_queue": get_default_study_queue().health(),
             "model_options": ["qwen3.5:9b", "gemini-flash-lite-latest"],
             "provider_options": [
                 {
