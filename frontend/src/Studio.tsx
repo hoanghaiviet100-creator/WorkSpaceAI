@@ -16,9 +16,13 @@ import {
   deleteStudySetApi,
   extractStudyErrorMessage,
   generateStudySetApi,
+  getStudyJobApi,
+  listStudyJobsApi,
   listStudySetsApi,
+  mapJobToPendingStudySet,
   mapPublicSetToStudySet,
   renameStudySetApi,
+  studyConfigFromJob,
 } from "./f2-study-api";
 import StudySession from "./StudySession";
 import StudyCreateDialog from "./StudyCreateDialog";
@@ -113,50 +117,193 @@ export default function Studio({
   );
   const available = useMemo(() => studySources(workspace), [workspace]);
   const working = sets.some((set) => set.status === "generating");
+  const activeJobKey = useMemo(
+    () =>
+      sets
+        .filter((set) => set.status === "generating" && set.backendJobId)
+        .map((set) => set.backendJobId!)
+        .sort()
+        .join(","),
+    [sets],
+  );
   useEffect(() => {
     if (launch) setConfig(launch);
   }, [launch]);
   useEffect(() => {
     if (!apiFor(workspace.id)) return;
     let active = true;
-    void listStudySetsApi(workspace.id)
-      .then((res) => {
-        if (!active || !res.sets?.length) return;
-        update((current) => {
-          const existing = current.studySets ?? [];
-          const byBackendId = new Map(
-            res.sets.map((s) => {
-              const prev = existing.find((e) => e.backendSetId === s.set_id);
-              const baseCfg: StudyConfig = prev?.config ?? {
-                kind: s.kind === "flashcards" ? "flashcard" : "quiz",
-                sourceIds: s.source_ids,
-                count: s.item_count || 5,
-                difficulty: "medium",
-                focus: "",
-                language: "auto",
+    void Promise.allSettled([
+      listStudySetsApi(workspace.id),
+      listStudyJobsApi(workspace.id),
+    ]).then(([setsOutcome, jobsOutcome]) => {
+      if (!active) return;
+      const serverSets =
+        setsOutcome.status === "fulfilled" ? (setsOutcome.value.sets ?? []) : [];
+      const serverJobs =
+        jobsOutcome.status === "fulfilled" ? (jobsOutcome.value.jobs ?? []) : [];
+      if (!serverSets.length && !serverJobs.length) return;
+
+      update((current) => {
+        const existing = current.studySets ?? [];
+        const byBackendId = new Map(
+          serverSets.map((s) => {
+            const prev = existing.find((e) => e.backendSetId === s.set_id);
+            const baseCfg: StudyConfig = prev?.config ?? {
+              kind: s.kind === "flashcards" ? "flashcard" : "quiz",
+              sourceIds: s.source_ids,
+              count: s.item_count || 5,
+              difficulty: "medium",
+              focus: "",
+              language: "auto",
+            };
+            return [s.set_id, mapPublicSetToStudySet(s, baseCfg)] as const;
+          }),
+        );
+        const byJobId = new Map(serverJobs.map((j) => [j.job_id, j] as const));
+        const placedBackendIds = new Set<string>();
+        const placedJobIds = new Set<string>();
+
+        const merged = existing.map((e) => {
+          if (e.backendSetId && byBackendId.has(e.backendSetId)) {
+            placedBackendIds.add(e.backendSetId);
+            return { ...e, ...byBackendId.get(e.backendSetId)! };
+          }
+          if (e.backendJobId && byJobId.has(e.backendJobId)) {
+            const job = byJobId.get(e.backendJobId)!;
+            placedJobIds.add(job.job_id);
+            if (job.status === "DONE" && job.set_id && byBackendId.has(job.set_id)) {
+              placedBackendIds.add(job.set_id);
+              return { ...byBackendId.get(job.set_id)!, backendJobId: job.job_id };
+            }
+            if (job.status === "FAILED") {
+              return {
+                ...e,
+                status: "error" as const,
+                error: job.error_message || "Could not create the study set.",
               };
-              return [s.set_id, mapPublicSetToStudySet(s, baseCfg)] as const;
-            }),
-          );
-          const merged = existing.map((e) =>
-            e.backendSetId && byBackendId.has(e.backendSetId)
-              ? { ...e, ...byBackendId.get(e.backendSetId)! }
-              : e,
-          );
-          const knownIds = new Set(existing.map((e) => e.backendSetId).filter(Boolean));
-          const fresh = res.sets
-            .filter((s) => !knownIds.has(s.set_id))
-            .map((s) => byBackendId.get(s.set_id)!);
-          return { ...current, studySets: [...fresh, ...merged] };
+            }
+            return mapJobToPendingStudySet(job, e);
+          }
+          return e;
         });
-      })
-      .catch(() => {
-        /* Server study history remains optional if backend is unreachable. */
+
+        const freshPending = serverJobs
+          .filter(
+            (j) =>
+              (j.status === "PENDING" || j.status === "PROCESSING") &&
+              !placedJobIds.has(j.job_id) &&
+              !(j.set_id && byBackendId.has(j.set_id)),
+          )
+          .map((j) => mapJobToPendingStudySet(j));
+
+        const freshSets = serverSets
+          .filter((s) => !placedBackendIds.has(s.set_id))
+          .map((s) => byBackendId.get(s.set_id)!);
+
+        return {
+          ...current,
+          studySets: [...freshPending, ...freshSets, ...merged],
+        };
       });
+    });
     return () => {
       active = false;
     };
   }, [workspace.id]);
+  useEffect(() => {
+    if (!activeJobKey || !apiFor(workspace.id)) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const jobIds = activeJobKey.split(",");
+
+    const pollOnce = async () => {
+      let keepPolling = false;
+      for (const jobId of jobIds) {
+        if (!active) return;
+        try {
+          const res = await getStudyJobApi(workspace.id, jobId);
+          if (!active) return;
+          if (res.job.status === "DONE") {
+            let publicSet = res.study_set;
+            if (!publicSet && res.job.set_id) {
+              const allSets = await listStudySetsApi(workspace.id);
+              if (!active) return;
+              publicSet =
+                allSets.sets.find((s) => s.set_id === res.job.set_id) ?? null;
+            }
+            if (publicSet) {
+              let completedId: string | null = null;
+              update((current) => {
+                const existing = current.studySets ?? [];
+                const prev = existing.find((s) => s.backendJobId === jobId);
+                const mapped: StudySet = {
+                  ...mapPublicSetToStudySet(
+                    publicSet!,
+                    studyConfigFromJob(res.job, prev?.config),
+                  ),
+                  backendJobId: jobId,
+                };
+                completedId = mapped.id;
+                const filtered = existing.filter(
+                  (s) =>
+                    s.backendJobId !== jobId &&
+                    s.backendSetId !== mapped.backendSetId,
+                );
+                return { ...current, studySets: [mapped, ...filtered] };
+              });
+              if (completedId) onSelect(completedId);
+            } else {
+              update((current) => ({
+                ...current,
+                studySets: current.studySets?.map((s) =>
+                  s.backendJobId === jobId
+                    ? {
+                        ...s,
+                        status: "error",
+                        error: "Completed study set could not be loaded.",
+                      }
+                    : s,
+                ),
+              }));
+            }
+          } else if (res.job.status === "FAILED") {
+            update((current) => ({
+              ...current,
+              studySets: current.studySets?.map((s) =>
+                s.backendJobId === jobId
+                  ? {
+                      ...s,
+                      status: "error",
+                      error:
+                        res.job.error_message ||
+                        "Could not create the study set.",
+                    }
+                  : s,
+              ),
+            }));
+          } else {
+            keepPolling = true;
+          }
+        } catch {
+          keepPolling = true;
+        }
+      }
+      if (active && keepPolling) {
+        timer = setTimeout(() => {
+          void pollOnce();
+        }, 1500);
+      }
+    };
+
+    timer = setTimeout(() => {
+      void pollOnce();
+    }, 1500);
+
+    return () => {
+      active = false;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [workspace.id, activeJobKey]);
   const changeSet = (id: string, change: (set: StudySet) => StudySet) =>
     update((current) => ({
       ...current,
@@ -191,11 +338,17 @@ export default function Studio({
         ? sources[0]?.name.replace(/\.[^.]+$/, "")
         : "Selected documents");
     const desiredTitle = retry?.title ?? `${tools[settings.kind].label} · ${base}`;
+    const requestKey =
+      retry?.idempotencyKey && !retry.backendJobId
+        ? retry.idempotencyKey
+        : crypto.randomUUID();
     const set: StudySet = {
       id: retry?.id ?? crypto.randomUUID(),
       title: desiredTitle,
       createdAt: retry?.createdAt ?? new Date().toISOString(),
       status: "generating",
+      idempotencyKey: requestKey,
+      backendJobId: undefined,
       config: settings,
       items: [],
     };
@@ -204,25 +357,55 @@ export default function Studio({
     closeConfig();
     try {
       if (apiFor(workspace.id)) {
-        const res = await generateStudySetApi(workspace.id, settings, desiredTitle);
-        if (!res.study_set) {
-          const detailMsg = [
-            res.message,
-            ...(res.source_issues ?? []).map((i) => i.message),
-            ...(res.generation_issues ?? []).map((i) => i.message),
-          ]
-            .filter(Boolean)
-            .join(" ");
+        const res = await generateStudySetApi(
+          workspace.id,
+          settings,
+          desiredTitle,
+          requestKey,
+        );
+        if (res.study_set) {
+          const mapped: StudySet = {
+            ...mapPublicSetToStudySet(res.study_set, settings),
+            backendJobId: res.job_id ?? undefined,
+          };
+          changeSet(set.id, () => mapped);
+          onSelect(mapped.id);
+          return;
+        }
+        if (res.job) {
+          if (res.job.status === "FAILED") {
+            changeSet(set.id, (current) => ({
+              ...current,
+              backendJobId: res.job!.job_id,
+              status: "error",
+              error:
+                res.job!.error_message ||
+                res.message ||
+                "Could not create the study set.",
+            }));
+            return;
+          }
           changeSet(set.id, (current) => ({
             ...current,
-            status: "error",
-            error: detailMsg || "Insufficient usable content to create a study set.",
+            backendJobId: res.job!.job_id,
+            idempotencyKey: requestKey,
+            title: res.job!.title?.trim() || desiredTitle,
+            status: "generating",
           }));
           return;
         }
-        const mapped = mapPublicSetToStudySet(res.study_set, settings);
-        changeSet(set.id, () => mapped);
-        onSelect(mapped.id);
+        const detailMsg = [
+          res.message,
+          ...(res.source_issues ?? []).map((i) => i.message),
+          ...(res.generation_issues ?? []).map((i) => i.message),
+        ]
+          .filter(Boolean)
+          .join(" ");
+        changeSet(set.id, (current) => ({
+          ...current,
+          status: "error",
+          error: detailMsg || "Insufficient usable content to create a study set.",
+        }));
         return;
       }
       const items = await createStudyItems(workspace, settings);

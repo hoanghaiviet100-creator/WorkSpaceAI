@@ -18,6 +18,12 @@ class Settings:
     ollama_num_ctx: int = int(os.getenv("OLLAMA_NUM_CTX", "3072"))
     ollama_num_predict: int = int(os.getenv("OLLAMA_NUM_PREDICT", "900"))
     ollama_include_thinking: bool = os.getenv("OLLAMA_INCLUDE_THINKING", "true").lower() == "true"
+    ollama_study_timeout_seconds: float = float(os.getenv("OLLAMA_STUDY_TIMEOUT_SECONDS", "420"))
+
+    # Redis & RQ Study Queue Configuration (empty REDIS_URL keeps synchronous mode for dev/CI)
+    redis_url: str = os.getenv("REDIS_URL", "")
+    rq_job_timeout_seconds: int = int(os.getenv("RQ_JOB_TIMEOUT_SECONDS", "480"))
+    study_job_lease_seconds: int = int(os.getenv("STUDY_JOB_LEASE_SECONDS", "540"))
     fastembed_model: str = os.getenv("FASTEMBED_MODEL", "intfloat/multilingual-e5-small")
     embedding_backend: str = os.getenv("EMBEDDING_BACKEND", "auto")
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")

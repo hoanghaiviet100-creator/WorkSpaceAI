@@ -38,14 +38,87 @@ services:
       - GMAIL_APP_PASSWORD=${GMAIL_APP_PASSWORD:-}
       - SMTP_HOST=${SMTP_HOST:-smtp.gmail.com}
       - SMTP_PORT=${SMTP_PORT:-587}
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
+      - OLLAMA_STUDY_TIMEOUT_SECONDS=${OLLAMA_STUDY_TIMEOUT_SECONDS:-420}
+      - RQ_JOB_TIMEOUT_SECONDS=${RQ_JOB_TIMEOUT_SECONDS:-480}
+      - STUDY_JOB_LEASE_SECONDS=${STUDY_JOB_LEASE_SECONDS:-540}
     volumes:
       - fastembed_cache:/var/cache/fastembed
       - workspace_data:/var/lib/workspaceai
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
-      ollama:
+      redis:
         condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - workspaceai-net
+
+  # ============================================================================
+  # WorkspaceAI Internal Redis (RQ Broker with noeviction)
+  # ============================================================================
+  redis:
+    image: redis:7-alpine
+    container_name: workspaceai-redis
+    command: ["redis-server", "--maxmemory", "512mb", "--maxmemory-policy", "noeviction", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+    restart: unless-stopped
+    networks:
+      - workspaceai-net
+
+  # ============================================================================
+  # WorkspaceAI Study RQ Worker (F2 Async Quiz / Flashcards Generation)
+  # ============================================================================
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: workspaceai-worker
+    command: ["python", "-m", "backend.workers.study_worker"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - PYTHONUNBUFFERED=1
+      - SQLITE_DB_PATH=/var/lib/workspaceai/workspace_ai.db
+      - LLM_PROVIDER=${LLM_PROVIDER:-ollama}
+      - OLLAMA_BASE_URL=${OLLAMA_DOCKER_URL:-http://ollama:11434}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen3.5:9b}
+      - OLLAMA_TAGS_CACHE_TTL=${OLLAMA_TAGS_CACHE_TTL:-60}
+      - OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE:-30m}
+      - OLLAMA_NUM_CTX=${OLLAMA_NUM_CTX:-3072}
+      - OLLAMA_NUM_PREDICT=${OLLAMA_NUM_PREDICT:-900}
+      - OLLAMA_INCLUDE_THINKING=${OLLAMA_INCLUDE_THINKING:-true}
+      - OLLAMA_STUDY_TIMEOUT_SECONDS=${OLLAMA_STUDY_TIMEOUT_SECONDS:-420}
+      - EMBEDDING_BACKEND=${EMBEDDING_BACKEND:-auto}
+      - FASTEMBED_MODEL=${FASTEMBED_MODEL:-intfloat/multilingual-e5-small}
+      - FASTEMBED_CACHE_PATH=/var/cache/fastembed
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-2.5-flash}
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
+      - RQ_JOB_TIMEOUT_SECONDS=${RQ_JOB_TIMEOUT_SECONDS:-480}
+      - STUDY_JOB_LEASE_SECONDS=${STUDY_JOB_LEASE_SECONDS:-540}
+    volumes:
+      - fastembed_cache:/var/cache/fastembed
+      - workspace_data:/var/lib/workspaceai
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"from backend.providers.study_queue import get_default_study_queue; h = get_default_study_queue().health(); raise SystemExit(0 if (h['redis_ok'] and h['worker_alive']) else 1)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     restart: unless-stopped
     networks:
       - workspaceai-net
@@ -110,6 +183,7 @@ services:
 
 volumes:
   workspace_data:
+  redis_data:
   ollama_models:
     name: workspaceai_ollama_models
   fastembed_cache:
