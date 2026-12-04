@@ -24,8 +24,8 @@ from backend.services.f2_study_job_service import reconcile_study_jobs
 
 logger = logging.getLogger(__name__)
 
-
 validate_production_settings()
+
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
