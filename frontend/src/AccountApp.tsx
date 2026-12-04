@@ -5,7 +5,7 @@ import {
   clearSession,
   hasSession,
   listNotes,
-  setSessionToken,
+  exchangeOAuthCode,
   signOut,
   whoAmI,
   type StoredNote,
@@ -42,17 +42,17 @@ export default function AccountApp() {
     const hashParams = new URLSearchParams(
       window.location.hash.replace(/^#/, ""),
     );
-    const oauthToken = hashParams.get("oauth_token");
+    const oauthCode = hashParams.get("oauth_code");
     const authError = hashParams.get("auth_error");
-    if (oauthToken) {
-      setSessionToken(oauthToken, true);
+    if (oauthCode) {
       window.history.replaceState(
         null,
         "",
         window.location.pathname + window.location.search,
       );
       setLoading(true);
-      void load()
+      void exchangeOAuthCode(oauthCode)
+        .then(load)
         .catch((err) => {
           if (hasSession()) setError(err.message);
         })

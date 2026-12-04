@@ -14,6 +14,9 @@ services:
         required: false
     environment:
       - PYTHONUNBUFFERED=1
+      - APP_ENV=${APP_ENV:-development}
+      - TRUST_PROXY=${TRUST_PROXY:-true}
+      - OAUTH_TOKEN_SECRET=${OAUTH_TOKEN_SECRET:-}
       - SQLITE_DB_PATH=/var/lib/workspaceai/workspace_ai.db
       - LLM_PROVIDER=${LLM_PROVIDER:-ollama}
       # Inside Docker network, use the internal service hostname "ollama".

@@ -43,10 +43,11 @@ def catalog():
         if not migrated:
             db.executescript((migrations_dir / "001_owned_workspaces.sql").read_text(encoding="utf-8"))
         version = db.execute("SELECT max(version) FROM workspace_migrations").fetchone()[0]
-        if version == 1:
-            db.executescript((migrations_dir / "002_oauth_accounts.sql").read_text(encoding="utf-8"))
-            version = 2
-        if version != 2:
+        for target, name in ((2, "002_oauth_accounts.sql"), (3, "003_oauth_login_codes.sql")):
+            if version == target - 1:
+                db.executescript((migrations_dir / name).read_text(encoding="utf-8"))
+                version = target
+        if version != 3:
             raise RuntimeError("Unsupported workspace catalog version.")
         yield db
 
@@ -124,6 +125,33 @@ def notebook_state(key):
     with catalog() as db:
         row = db.execute("SELECT note FROM owned_workspaces WHERE id=? AND note IS NOT NULL", (key,)).fetchone()
         return json.loads(row[0]) if row else {}
+
+
+LOGIN_CODE_TTL_SECONDS = 60
+
+
+def create_login_code(account_id: str, remember: bool) -> str:
+    """One-time, short-lived code handed to the browser instead of the session token."""
+    code = secrets.token_urlsafe(32)
+    now = int(time.time())
+    with catalog() as db:
+        db.execute("DELETE FROM oauth_login_codes WHERE expires<=?", (now,))
+        db.execute("INSERT INTO oauth_login_codes(digest, account_id, remember, expires) VALUES(?,?,?,?)",
+                   (sha256(code.encode()).digest(), account_id, 1 if remember else 0, now + LOGIN_CODE_TTL_SECONDS))
+    return code
+
+
+def redeem_login_code(code: str) -> str | None:
+    """Exchange a login code for a session token. Single use; None if unknown or expired."""
+    digest = sha256(code.encode()).digest()
+    now = int(time.time())
+    with catalog() as db:
+        row = db.execute("SELECT account_id, remember FROM oauth_login_codes WHERE digest=? AND expires>?",
+                         (digest, now)).fetchone()
+        if not row or db.execute("DELETE FROM oauth_login_codes WHERE digest=?", (digest,)).rowcount != 1:
+            return None
+        account_id, remember = row["account_id"], bool(row["remember"])
+    return issue_session(account_id, remember)
 
 
 def create_oauth_state(provider: str, remember: bool = True, redirect_to: str = "/") -> str:

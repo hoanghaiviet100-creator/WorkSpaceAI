@@ -72,6 +72,13 @@ export async function authenticate(
   );
   setSessionToken(result.token, fields.remember);
 }
+export async function exchangeOAuthCode(code: string) {
+  const result = await request<{ token: string }>(
+    "/auth/oauth/exchange",
+    json({ code }),
+  );
+  setSessionToken(result.token, true);
+}
 export const signOut = () => request("/auth/logout", json({}));
 export const whoAmI = () =>
   request<{

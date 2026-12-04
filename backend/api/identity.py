@@ -2,16 +2,20 @@ from typing import Annotated, Optional
 import sqlite3
 from urllib.parse import quote
 from uuid import UUID
-from fastapi import APIRouter, Depends, Form, Header, HTTPException
+import logging
+
+from fastapi import APIRouter, Depends, Form, Header, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
 import re
 
+from backend.api import rate_limit
 from backend.core.config import settings
 from backend.repositories import account_repository as accounts
 from backend.services import oauth_service
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api")
 bearer = HTTPBearer(auto_error=False)
 
@@ -50,7 +54,8 @@ class Registration(Credentials):
     password: str = Field(min_length=12, max_length=256)
 
 
-@router.post("/auth/register", status_code=201)
+@router.post("/auth/register", status_code=201,
+             dependencies=[Depends(rate_limit.throttle("register", 5, 3600))])
 def register(req: Registration):
     try:
         user = accounts.register(req.email, req.name.strip(), req.password)
@@ -59,11 +64,14 @@ def register(req: Registration):
     return {"token": accounts.issue_session(user, req.remember)}
 
 
-@router.post("/auth/login")
-def login(req: Credentials):
+@router.post("/auth/login", dependencies=[Depends(rate_limit.throttle("login", 20, 60))])
+def login(req: Credentials, request: Request):
+    rate_limit.check_login_allowed(request, req.email)
     user = accounts.authenticate(req.email, req.password)
     if user is None:
+        rate_limit.record_login_failure(request, req.email)
         raise HTTPException(401, "Invalid email address or password.")
+    rate_limit.clear_login_failures(request, req.email)
     return {"token": accounts.issue_session(user, req.remember)}
 
 
@@ -129,15 +137,16 @@ def _complete_oauth_callback(
                 expires_at=profile.expires_at,
                 sender_email=profile.email,
             )
-        session_token = accounts.issue_session(account_id, remember=bool(saved_state["remember"]))
+        login_code = accounts.create_login_code(account_id, remember=bool(saved_state["remember"]))
         gmail_send = "1" if accounts.user_has_gmail_send(account_id) else "0"
         base = settings.oauth_frontend_url.rstrip("/")
         return RedirectResponse(
-            url=f"{base}/#oauth_token={quote(session_token)}&provider={quote(provider)}&gmail_send={gmail_send}",
+            url=f"{base}/#oauth_code={quote(login_code)}&provider={quote(provider)}&gmail_send={gmail_send}",
             status_code=302,
         )
-    except Exception as exc:
-        return _frontend_error_redirect(str(exc) or f"{provider.title()} sign-in could not be completed.")
+    except Exception:
+        logger.exception("OAuth callback failed for provider %s", provider)
+        return _frontend_error_redirect(f"{provider.title()} sign-in could not be completed.")
 
 
 @router.get("/auth/oauth/{provider}/start")
@@ -172,6 +181,19 @@ def oauth_callback_apple(
     user: Optional[str] = Form(default=None),
 ):
     return _complete_oauth_callback("apple", code, state, error, user_json=user)
+
+
+class OAuthExchange(BaseModel):
+    code: str = Field(min_length=16, max_length=128)
+
+
+@router.post("/auth/oauth/exchange", dependencies=[Depends(rate_limit.throttle("oauth-exchange", 20, 60))])
+def oauth_exchange(req: OAuthExchange):
+    """Swap the one-time code from the OAuth redirect for a session token (keeps tokens out of URLs)."""
+    token = accounts.redeem_login_code(req.code)
+    if token is None:
+        raise HTTPException(401, "Sign-in code is invalid or expired.")
+    return {"token": token}
 
 
 @router.post("/auth/logout")

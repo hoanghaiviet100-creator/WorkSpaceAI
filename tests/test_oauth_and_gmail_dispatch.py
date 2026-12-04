@@ -29,6 +29,12 @@ def client(tmp_path, monkeypatch):
     return TestClient(app)
 
 
+def _redeem(client, frag) -> str:
+    resp = client.post("/api/auth/oauth/exchange", json={"code": frag["oauth_code"][0]})
+    assert resp.status_code == 200
+    return resp.json()["token"]
+
+
 def _extract_fragment_params(location: str) -> dict[str, list[str]]:
     parsed = urlparse(location)
     return parse_qs(parsed.fragment)
@@ -73,7 +79,8 @@ def test_google_oauth_authorizes_gmail_and_dispatches_via_backend(client, monkey
     cb = client.get(f"/api/auth/oauth/google/callback?code=auth-code&state={state}", follow_redirects=False)
     assert cb.status_code == 302
     frag = _extract_fragment_params(cb.headers["location"])
-    token = frag["oauth_token"][0]
+    assert "oauth_token" not in frag
+    token = _redeem(client, frag)
     assert frag["provider"] == ["google"]
     assert frag["gmail_send"] == ["1"]
 
@@ -167,7 +174,7 @@ def test_facebook_and_apple_login_without_gmail_use_local_mock(client, monkeypat
     assert fb_cb.status_code == 302
     fb_frag = _extract_fragment_params(fb_cb.headers["location"])
     assert fb_frag["gmail_send"] == ["0"]
-    fb_headers = {"Authorization": f"Bearer {fb_frag['oauth_token'][0]}"}
+    fb_headers = {"Authorization": f"Bearer {_redeem(client, fb_frag)}"}
     assert client.get("/api/auth/me", headers=fb_headers).json()["gmail_send_authorized"] is False
 
     # Apple start + POST form_post callback
@@ -195,7 +202,7 @@ def test_facebook_and_apple_login_without_gmail_use_local_mock(client, monkeypat
     ap_frag = _extract_fragment_params(ap_cb.headers["location"])
     assert ap_frag["provider"] == ["apple"]
     assert ap_frag["gmail_send"] == ["0"]
-    ap_headers = {"Authorization": f"Bearer {ap_frag['oauth_token'][0]}"}
+    ap_headers = {"Authorization": f"Bearer {_redeem(client, ap_frag)}"}
 
     # Verify non-Google account falls back to local_mock (no gmail_oauth)
     ws_id = str(uuid4())
