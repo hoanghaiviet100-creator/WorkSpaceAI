@@ -42,9 +42,11 @@ from backend.core.schemas import (
     UserRequest,
 )
 from backend.providers.llm_provider import LLMProvider, llm_provider
+from backend.repositories import account_repository as accounts
 from backend.repositories.draft_repository import DraftRepository, draft_repository
 from backend.repositories.workspace_repository import WorkspaceRepository, workspace_repository
 from backend.services.document_service import UPLOAD_CACHE_DIR
+from backend.services import oauth_service
 
 
 def _load_attachments(
@@ -105,12 +107,19 @@ class EmailService:
         workspace_repo: Optional[WorkspaceRepository] = None,
         provider: Optional[LLMProvider] = None,
         read_original=None, workspace_id: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> None:
         self.read_original = read_original
         self.workspace_id = workspace_id
+        self.user_id = user_id
         self.draft_repo = draft_repo or draft_repository
         self.workspace_repo = workspace_repo or workspace_repository
         self.provider = provider or llm_provider
+
+    def effective_delivery_mode(self) -> str:
+        if self.user_id and accounts.user_has_gmail_send(self.user_id):
+            return "gmail_oauth"
+        return delivery_mode()
 
     def create_draft(
         self,
@@ -253,7 +262,7 @@ class EmailService:
         manifest = _load_attachments(ids, self.workspace_repo, read_original=self.read_original)
         if attachment_snapshot is not None and attachment_snapshot != manifest:
             raise SecurityError("Attachments changed. Review the current files again.")
-        mode = delivery_mode()
+        mode = self.effective_delivery_mode()
         _, digest = approve_snapshot(
             dispatch_mode=mode,
             recipients=final_recipients,
@@ -327,7 +336,7 @@ class EmailService:
         body = getattr(stored, "body", "")
         attachments = getattr(stored, "attachments", None) or getattr(stored, "attachment_ids", []) or []
 
-        mode = delivery_mode()
+        mode = self.effective_delivery_mode()
         if current_state == SENT:
             raise FSMStateError("Duplicate dispatch blocked: email draft has already been sent.")
         if current_state != APPROVED:
@@ -353,7 +362,25 @@ class EmailService:
         self._set_draft_state(stored, EmailFSMState.SENDING)
         self.draft_repo.save(stored)
         outcome, error = EmailFSMState.SENT, None
-        if mode == "gmail_real":
+        oauth_sender = ""
+        if mode == "gmail_oauth":
+            token_info = oauth_service.refresh_google_access_token(self.user_id or "")
+            if token_info is None:
+                outcome, error = (
+                    EmailFSMState.FAILED,
+                    "Google Gmail send permission is missing or expired. Please sign in with Google again.",
+                )
+            else:
+                access_token, oauth_sender = token_info
+                outcome, error = oauth_service.send_via_gmail_api(
+                    access_token,
+                    oauth_sender,
+                    msg,
+                    _normalize_recipients(recipients).split(","),
+                    subject,
+                    body,
+                )
+        elif mode == "gmail_real":
             outcome, error = self._send_smtp(msg, _normalize_recipients(recipients).split(","), subject, body)
         timestamp = self._set_draft_state(stored, outcome)
         self.draft_repo.save(stored)
@@ -364,8 +391,13 @@ class EmailService:
         if error:
             result["error"] = error
         else:
-            result["message"] = "Mock send completed." if mode == "local_mock" else "SMTP accepted the message."
-            if mode == "gmail_real":
+            if mode == "local_mock":
+                result["message"] = "Mock send completed."
+            elif mode == "gmail_oauth":
+                result["message"] = "Gmail API accepted the message."
+                result.update(sender=oauth_sender, recipient=recipients, attachments=attachments)
+            else:
+                result["message"] = "SMTP accepted the message."
                 result.update(sender=settings.gmail_sender_email, recipient=recipients, attachments=attachments)
         return result
 

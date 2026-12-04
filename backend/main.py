@@ -17,12 +17,14 @@ from backend.api.document_routes import router as document_router
 from backend.api.email_routes import approve_email, router as email_router
 from backend.api.f2_study_routes import router as study_router
 from backend.api.runtime_routes import router as runtime_router
-from backend.core.config import settings
+from backend.core.config import settings, validate_production_settings
 from backend.repositories.account_repository import catalog
 from backend.repositories.workspace_repository import workspace_repository
 from backend.services.f2_study_job_service import reconcile_study_jobs
 
 logger = logging.getLogger(__name__)
+
+validate_production_settings()
 
 
 @asynccontextmanager

@@ -18,7 +18,7 @@ import {
   saveEmailDraft,
   ApiError,
 } from "./api";
-import { draftPayload, validRecipient, sha256 } from "./workflow-model";
+import { recipientAddress, draftPayload, validRecipient, sha256 } from "./workflow-model";
 import { isVerified, type EmailState } from "./schema";
 
 type Lock = { status: "pending" | "uncertain" | "sent"; mode?: string };
@@ -39,6 +39,16 @@ type Review = {
 };
 const localReviewKey = (d: Draft, files: ReviewedFile[]) =>
   JSON.stringify([d.id, draftPayload(d), d.cc, files]);
+const buildGmailComposeUrl = (to: string, subject: string, body: string) => {
+  const params = new URLSearchParams({
+    view: "cm",
+    fs: "1",
+    to: recipientAddress(to),
+    su: subject,
+    body,
+  });
+  return `https://mail.google.com/mail/?${params.toString()}`;
+};
 export default function Email({
   draft,
   onChange,
@@ -46,6 +56,7 @@ export default function Email({
   notify,
   workspaceId,
   sources,
+  gmailSendAuthorized,
 }: {
   draft: Draft;
   onChange: (d: Draft) => void;
@@ -53,6 +64,7 @@ export default function Email({
   notify: (s: string) => void;
   workspaceId: string;
   sources: Source[];
+  gmailSendAuthorized?: boolean;
 }) {
   const [snapshot, setSnapshot] = useState<Review | null>(null);
   const [review, setReview] = useState<Review | null>(null);
@@ -101,6 +113,23 @@ export default function Email({
   const connected = apiFor(workspaceId);
   const canSend =
     connected && draft.origin === "server" && !!draft.id && !!snapshot?.digest;
+  const openGmailPopupAndCopy = async () => {
+    const recipient = recipientAddress(draft.to);
+    const clipboardText = `To: ${recipient}\nSubject: ${draft.subject}\n\n${draft.body}`;
+    try {
+      await navigator.clipboard?.writeText(clipboardText);
+    } catch {
+      // Ignore clipboard permission errors; URL params still pre-fill Gmail compose.
+    }
+    window.open(
+      buildGmailComposeUrl(draft.to, draft.subject, draft.body),
+      "_blank",
+      "noopener,noreferrer,width=780,height=680",
+    );
+    notify(
+      "Opened Gmail compose and copied recipient, subject & body to clipboard.",
+    );
+  };
   const change = (field: keyof Draft, value: string | string[]) => {
     onChange({ ...draft, [field]: value, updatedAt: new Date().toISOString() });
     setError("");
@@ -212,6 +241,13 @@ export default function Email({
       return;
     }
     try {
+      const shouldFallbackPopup =
+        !gmailSendAuthorized &&
+        snapshot?.mode !== "gmail_oauth" &&
+        snapshot?.mode !== "gmail_real";
+      if (shouldFallbackPopup) {
+        await openGmailPopupAndCopy();
+      }
       const result = await sendApprovedDraft(
         draft.id!,
         snapshot!.digest!,
@@ -227,9 +263,11 @@ export default function Email({
             updatedAt: new Date().toISOString(),
           });
           notify(
-            result.dispatch_mode === "local_mock"
-              ? "Server simulation completed. No real email was sent."
-              : "The server accepted the email submission.",
+            result.dispatch_mode === "gmail_oauth"
+              ? "Sent directly via your Google Gmail account."
+              : result.dispatch_mode === "local_mock"
+                ? "Opened Gmail compose with copied draft (server recorded mock dispatch)."
+                : "The server accepted the email submission.",
           );
         }
       } else if (result.status === "FAILED") {
@@ -490,25 +528,44 @@ export default function Email({
         <div className="send-controls">
           <span className="small muted">
             {state === "SENT"
-              ? lock?.mode === "local_mock"
-                ? "Server mock completed · no real email sent"
-                : "Server accepted · delivery receipt unavailable"
+              ? lock?.mode === "gmail_oauth"
+                ? "Sent directly via your Google Gmail account"
+                : lock?.mode === "local_mock"
+                  ? "Server mock completed · Gmail compose fallback"
+                  : "Server accepted · delivery receipt unavailable"
               : connected
-                ? "Approval and dispatch are confirmed by the server"
-                : "Backend not connected · draft stays local"}
+                ? gmailSendAuthorized
+                  ? "Connected to Google Gmail · sends via backend"
+                  : "Not connected to Google Gmail · opens Gmail popup & copies fields"
+                : "Backend not connected · opens Gmail popup & copies fields"}
           </span>
-          <button
-            className="button primary"
-            disabled={!reviewed || !canSend || blocked}
-            onClick={submit}
-          >
-            <Send size={14} />
-            {busy
-              ? "Submitting…"
-              : state === "SENT"
-                ? "Submission completed"
-                : "Send approved email"}
-          </button>
+          <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+            {!gmailSendAuthorized &&
+              state !== "SENT" &&
+              validRecipient(draft.to) &&
+              !!draft.subject.trim() &&
+              !!draft.body.trim() && (
+                <button
+                  type="button"
+                  className="button"
+                  onClick={() => void openGmailPopupAndCopy()}
+                >
+                  Open in Gmail & copy
+                </button>
+              )}
+            <button
+              className="button primary"
+              disabled={!reviewed || !canSend || blocked}
+              onClick={submit}
+            >
+              <Send size={14} />
+              {busy
+                ? "Submitting…"
+                : state === "SENT"
+                  ? "Submission completed"
+                  : "Send approved email"}
+            </button>
+          </div>
         </div>
         {connected && draft.origin !== "server" && !blocked && (
           <Notice tone="neutral">
@@ -633,9 +690,11 @@ export default function Email({
           </div>
           {review.mode && (
             <p>
-              {review.mode === "local_mock"
-                ? "Simulated delivery"
-                : "Send via Gmail SMTP"}
+              {review.mode === "gmail_oauth"
+                ? "Send directly via your Google account (Gmail API)"
+                : review.mode === "gmail_real"
+                  ? "Send via Gmail SMTP"
+                  : "Google Gmail permission not connected — sending will open a Gmail compose popup and copy recipient, subject, and body automatically."}
             </p>
           )}
           <p className="fingerprint">Local SHA-256 · {review.hash}</p>

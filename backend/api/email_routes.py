@@ -13,16 +13,19 @@ from __future__ import annotations
 
 import smtplib
 import socket
-from typing import Any, Dict, List, Optional, Union
-from fastapi import APIRouter, HTTPException, Query
+from typing import Annotated, Any, Dict, List, Optional, Union
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel
 
 from backend.algorithms.email_state_machine import FSMStateError, SecurityError
+from backend.api.identity import bearer
 from backend.api.workspace import ScopedEmail
 from backend.core.config import settings
 from backend.core.guardrails import detect_prompt_injection
 from backend.core.schemas import ApproveDraftRequest, CreateDraftRequest, EmailDraftPayload, EmailDraftRecord
 from backend.providers.llm_provider import EmailDraftUnavailable
+from backend.repositories import account_repository as accounts
 from backend.services.email_service import DeliveryModeChanged, delivery_mode
 
 class GenerateEmailRequest(BaseModel):
@@ -49,13 +52,18 @@ def generate_email_endpoint(email_service: ScopedEmail, prompt: Optional[str] = 
 
 
 @router.get("/connection")
-def get_email_connection():
-    """Returns whether Gmail SMTP is configured or if local mock mode is active."""
+def get_email_connection(
+    credentials: Annotated[Optional[HTTPAuthorizationCredentials], Depends(bearer)] = None,
+):
+    """Returns whether Gmail OAuth, Gmail SMTP, or local mock mode is active."""
+    user = accounts.session_user(credentials.credentials) if credentials else None
+    gmail_oauth_authorized = bool(user and accounts.user_has_gmail_send(user["id"]))
     mock = settings.email_dispatch_mode != "gmail_real"
     configured = bool(settings.gmail_sender_email.strip() and settings.gmail_app_password.strip())
     return {
-        "mode": "local_mock" if mock else "gmail_real",
-        "configured": configured,
+        "mode": "gmail_oauth" if gmail_oauth_authorized else ("local_mock" if mock else "gmail_real"),
+        "configured": configured or gmail_oauth_authorized,
+        "gmail_oauth_authorized": gmail_oauth_authorized,
     }
 
 
@@ -84,7 +92,7 @@ def draft_status(email_service: ScopedEmail, draft_id: str):
     if draft is None:
         raise HTTPException(status_code=404, detail="Draft not found.")
     return {"revision": draft.revision, "state": draft.fsm_state or draft.state,
-            "dispatch_mode": draft.dispatch_mode, "current_mode": delivery_mode()}
+            "dispatch_mode": draft.dispatch_mode, "current_mode": email_service.effective_delivery_mode()}
 
 
 @router.post("/{draft_id}/approve", response_model=Union[EmailDraftRecord, EmailDraftPayload])

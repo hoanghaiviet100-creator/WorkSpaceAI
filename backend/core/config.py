@@ -7,8 +7,25 @@ except ImportError:
     pass
 
 
+DEFAULT_OAUTH_TOKEN_SECRET = "workspaceai-local-oauth-secret-change-in-prod"
+MIN_OAUTH_TOKEN_SECRET_LENGTH = 32
+
+
+_APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
+
+
 @dataclass
 class Settings:
+    # "production" enforces strict secret validation at startup.
+    app_env: str = _APP_ENV
+    # Unverified password accounts may only reach /auth/* until they confirm their inbox.
+    # Defaults to on in production, off in development.
+    require_email_verification: bool = (
+        os.getenv("EMAIL_VERIFICATION_REQUIRED") or ("true" if _APP_ENV == "production" else "false")
+    ).strip().lower() == "true"
+    # Trust X-Forwarded-For only when running behind a known reverse proxy (nginx).
+    trust_proxy: bool = os.getenv("TRUST_PROXY", "false").lower() == "true"
+    rate_limit_enabled: bool = os.getenv("RATE_LIMIT_ENABLED", "true").lower() == "true"
     llm_provider: str = os.getenv("LLM_PROVIDER", "mock")
     ollama_base_url: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
     ollama_model: str = os.getenv("OLLAMA_MODEL", "qwen3.5:9b")
@@ -47,6 +64,19 @@ class Settings:
     smtp_host: str = os.getenv("SMTP_HOST", "smtp.gmail.com")
     smtp_port: int = int(os.getenv("SMTP_PORT", "587"))
 
+    # OAuth Social Login (Google with gmail.send, Facebook, Apple)
+    oauth_frontend_url: str = os.getenv("OAUTH_FRONTEND_URL", "http://localhost:5173")
+    oauth_backend_url: str = os.getenv("OAUTH_BACKEND_URL", "http://localhost:8000")
+    oauth_token_secret: str = os.getenv("OAUTH_TOKEN_SECRET", DEFAULT_OAUTH_TOKEN_SECRET)
+    google_client_id: str = os.getenv("GOOGLE_CLIENT_ID", "")
+    google_client_secret: str = os.getenv("GOOGLE_CLIENT_SECRET", "")
+    facebook_app_id: str = os.getenv("FACEBOOK_APP_ID", "")
+    facebook_app_secret: str = os.getenv("FACEBOOK_APP_SECRET", "")
+    apple_client_id: str = os.getenv("APPLE_CLIENT_ID", "")
+    apple_team_id: str = os.getenv("APPLE_TEAM_ID", "")
+    apple_key_id: str = os.getenv("APPLE_KEY_ID", "")
+    apple_private_key: str = os.getenv("APPLE_PRIVATE_KEY", "")
+
     # Database Configuration (SQLite default for Local-First Zero-Config, MySQL optional)
     database_type: str = os.getenv("DATABASE_TYPE", "sqlite")
     sqlite_db_path: str = os.getenv("SQLITE_DB_PATH", "workspace_ai.db")
@@ -76,4 +106,18 @@ class Settings:
 
 
 settings = Settings()
+
+
+def validate_production_settings(current: Settings | None = None) -> None:
+    """Refuse to start in production with a missing, default or weak token-encryption secret."""
+    cfg = current or settings
+    if cfg.app_env != "production":
+        return
+    secret = cfg.oauth_token_secret
+    if secret == DEFAULT_OAUTH_TOKEN_SECRET or len(secret) < MIN_OAUTH_TOKEN_SECRET_LENGTH:
+        raise RuntimeError(
+            "OAUTH_TOKEN_SECRET must be set to a unique random value of at least "
+            f"{MIN_OAUTH_TOKEN_SECRET_LENGTH} characters when APP_ENV=production "
+            "(generate one with: python -c \"import secrets; print(secrets.token_urlsafe(48))\")."
+        )
 

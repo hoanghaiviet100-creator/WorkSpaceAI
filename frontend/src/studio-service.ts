@@ -13,8 +13,6 @@ export async function generateStudio(
       source.status === "Processed" &&
       source.origin === "server",
   );
-  if (!selected.length)
-    throw Error("Select at least one ready source before drafting an email.");
   if (!validRecipient(config.recipient))
     throw Error("Enter a valid recipient email address.");
 
@@ -30,7 +28,7 @@ export async function generateStudio(
   if (!response.draft)
     throw Error(
       response.message ||
-        "Could not create the draft. Check the recipient and selected sources.",
+        "Could not create the draft. Check the recipient and try again.",
     );
 
   const draft = draftFromServer(
