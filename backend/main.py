@@ -1,3 +1,5 @@
+from contextlib import asynccontextmanager
+import logging
 from pathlib import Path
 import sqlite3
 import sys
@@ -8,7 +10,6 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from fastapi import FastAPI, HTTPException
-from backend.core.config import validate_production_settings
 from backend.api.request_limits import RequestSizeLimit
 from backend.api.identity import router as identity_router
 from backend.api.chat_routes import handle_user_request, router as chat_router
@@ -16,13 +17,31 @@ from backend.api.document_routes import router as document_router
 from backend.api.email_routes import approve_email, router as email_router
 from backend.api.f2_study_routes import router as study_router
 from backend.api.runtime_routes import router as runtime_router
+from backend.core.config import settings, validate_production_settings
 from backend.repositories.account_repository import catalog
 from backend.repositories.workspace_repository import workspace_repository
+from backend.services.f2_study_job_service import reconcile_study_jobs
+
+logger = logging.getLogger(__name__)
 
 
 validate_production_settings()
 
-app = FastAPI(title="WorkspaceAI — CSC10014 Virtual Assistant Backend")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    if settings.redis_url and settings.redis_url.strip():
+        try:
+            summary = reconcile_study_jobs()
+            logger.info("API startup study job reconcile summary: %s", summary)
+        except Exception as exc:  # pragma: no cover - defensive startup fallback
+            logger.warning("API startup study job reconcile skipped: %s", exc)
+    yield
+
+
+app = FastAPI(
+    title="WorkspaceAI — CSC10014 Virtual Assistant Backend",
+    lifespan=_lifespan,
+)
 
 app.add_middleware(RequestSizeLimit)
 

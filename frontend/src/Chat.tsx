@@ -446,6 +446,7 @@ export default function Chat({
           result.state = "abstention";
           result.answerText = response.message;
         } else if (response.route === "QA_FLOW") {
+          result.isSummary = response.status === "SUMMARY_GENERATED";
           result.state =
             result.evidenceIds.length || response.status === "CONVERSATION"
               ? "answer"
@@ -795,6 +796,9 @@ export default function Chat({
                       )}
                       {m.evidenceIds.map((id, index) => {
                         const e = workspace.evidence[id];
+                        if (m.isSummary && m.answerText && e && isVerified(e.verificationStatus)) {
+                          return <Citation key={id} id={id} onOpen={onEvidence} number={index + 1} />;
+                        }
                         const section = e?.section;
                         const continuesSection = !!section &&
                           workspace.evidence[m.evidenceIds[index - 1]]?.section === section;

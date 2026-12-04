@@ -1,6 +1,8 @@
 """Versioned retrieval snapshots backed by each workspace's SQLite file."""
 from collections import OrderedDict
 from contextlib import closing, contextmanager
+import hashlib
+import json
 from pathlib import Path
 import sqlite3
 from threading import Lock
@@ -25,6 +27,11 @@ class Library:
     @contextmanager
     def connect(self):
         with closing(sqlite3.connect(self.path, timeout=20, check_same_thread=False)) as db, db:
+            db.execute("PRAGMA busy_timeout=5000")
+            try:
+                db.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.OperationalError:
+                pass
             db.execute("""CREATE TABLE IF NOT EXISTS documents (
                 id TEXT PRIMARY KEY, metadata TEXT NOT NULL, chunks BLOB NOT NULL, original BLOB NOT NULL
             )""")
@@ -32,6 +39,56 @@ class Library:
                 id INTEGER PRIMARY KEY CHECK (id = 1), value INTEGER NOT NULL
             )""")
             yield db
+
+    @staticmethod
+    def compute_metadata_digest(docs_by_id: dict[str, DocumentMetadata], doc_ids: tuple[str, ...]) -> str:
+        rows = []
+        for doc_id in sorted(doc_ids):
+            doc = docs_by_id.get(doc_id)
+            if doc is None:
+                rows.append({"doc_id": doc_id, "missing": True})
+            else:
+                rows.append({
+                    "doc_id": doc_id,
+                    "version": doc.version_id,
+                    "hash": doc.file_hash,
+                })
+        payload = json.dumps(rows, sort_keys=True, ensure_ascii=True).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
+    @contextmanager
+    def hold_source_fence(self, doc_ids: tuple[str, ...]):
+        """
+        Locks `library.sqlite` (`BEGIN IMMEDIATE`, blocking concurrent `Library.edit()`)
+        while reading only lightweight `documents.metadata` JSON to verify source digests.
+        Caller must acquire this lock BEFORE locking `study.sqlite` to preserve lock ordering.
+        """
+        with closing(
+            sqlite3.connect(self.path, timeout=20, check_same_thread=False, isolation_level=None)
+        ) as db:
+            db.execute("PRAGMA busy_timeout=5000")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                docs_by_id: dict[str, DocumentMetadata] = {}
+                unique_ids = tuple(sorted(set(doc_ids)))
+                if unique_ids:
+                    tbl = db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='documents'"
+                    ).fetchone()
+                    if tbl is not None:
+                        placeholders = ",".join("?" for _ in unique_ids)
+                        for (raw_meta,) in db.execute(
+                            f"SELECT metadata FROM documents WHERE id IN ({placeholders})",
+                            unique_ids,
+                        ):
+                            doc = DocumentMetadata.model_validate_json(raw_meta)
+                            docs_by_id[doc.doc_id] = doc
+                all_present = all(doc_id in docs_by_id for doc_id in unique_ids)
+                digest = self.compute_metadata_digest(docs_by_id, tuple(doc_ids))
+                yield all_present, digest
+            finally:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
 
     def read_original(self, doc_id, limit):
         with self.connect() as db:

@@ -57,13 +57,43 @@ export type StudySetPublicPayload = {
   updated_at: string;
 };
 
+export type StudyJobPayload = {
+  job_id: string;
+  workspace_id: string;
+  kind: "quiz" | "flashcards";
+  title?: string | null;
+  status: "PENDING" | "PROCESSING" | "DONE" | "FAILED";
+  set_id?: string | null;
+  config: Record<string, unknown>;
+  source_ids: string[];
+  source_snapshot_digest: string;
+  error_code?: string | null;
+  error_message?: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
 export type GenerateStudySetResponse = {
   status: string;
   message: string;
-  engine: string;
-  offline_extractive: boolean;
-  generation_issues: Array<{ code: string; message: string }>;
-  source_issues: Array<{ code: string; message: string; doc_id?: string }>;
+  job_id?: string | null;
+  set_id?: string | null;
+  job?: StudyJobPayload | null;
+  engine?: string;
+  offline_extractive?: boolean;
+  generation_issues?: Array<{ code: string; message: string }>;
+  source_issues?: Array<{ code: string; message: string; doc_id?: string }>;
+  study_set: StudySetPublicPayload | null;
+};
+
+export type ListStudyJobsResponse = {
+  workspace_id: string;
+  jobs: StudyJobPayload[];
+};
+
+export type GetStudyJobResponse = {
+  workspace_id: string;
+  job: StudyJobPayload;
   study_set: StudySetPublicPayload | null;
 };
 
@@ -257,21 +287,80 @@ export function extractStudyErrorMessage(error: unknown): {
   return { message: "Study server request failed." };
 }
 
+export function studyConfigFromJob(
+  job: StudyJobPayload,
+  fallback?: StudyConfig,
+): StudyConfig {
+  if (fallback) return fallback;
+  const rawDifficulty = String(job.config?.difficulty ?? "standard");
+  const difficulty: StudyConfig["difficulty"] =
+    rawDifficulty === "foundation"
+      ? "easy"
+      : rawDifficulty === "challenge"
+        ? "hard"
+        : "medium";
+  const rawLang = String(job.config?.language ?? "vi");
+  const language: StudyConfig["language"] =
+    rawLang === "en" ? "en" : rawLang === "auto" ? "auto" : "vi";
+  const style: StudyConfig["style"] =
+    job.config?.style === "cloze" ? "cloze" : "learning";
+  return {
+    kind: job.kind === "flashcards" ? "flashcard" : "quiz",
+    sourceIds: Array.isArray(job.source_ids) ? job.source_ids : [],
+    count: typeof job.config?.count === "number" ? job.config.count : 5,
+    difficulty,
+    focus:
+      typeof job.config?.focus === "string" && job.config.focus !== "balanced"
+        ? job.config.focus
+        : "",
+    language,
+    style,
+  };
+}
+
+export function mapJobToPendingStudySet(
+  job: StudyJobPayload,
+  prev?: StudySet,
+): StudySet {
+  const kindLabel = job.kind === "flashcards" ? "Flashcards" : "Quiz";
+  return {
+    id: prev?.id ?? `job-${job.job_id}`,
+    backendJobId: job.job_id,
+    idempotencyKey: prev?.idempotencyKey,
+    title: prev?.title || job.title?.trim() || kindLabel,
+    createdAt: prev?.createdAt ?? job.created_at,
+    status: job.status === "FAILED" ? "error" : "generating",
+    error:
+      job.status === "FAILED"
+        ? job.error_message || "Could not create the study set."
+        : undefined,
+    config: studyConfigFromJob(job, prev?.config),
+    items: [],
+  };
+}
+
 export async function generateStudySetApi(
   workspaceId: string,
   config: StudyConfig,
   title?: string,
+  idempotencyKey?: string,
 ): Promise<GenerateStudySetResponse> {
   const difficultyMap = {
     easy: "foundation",
     medium: "standard",
     hard: "challenge",
   } as const;
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (idempotencyKey?.trim()) {
+    headers["Idempotency-Key"] = idempotencyKey.trim();
+  }
   return request<GenerateStudySetResponse>(
     "/study/sets/generate",
     {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({
         kind: config.kind === "flashcard" ? "flashcards" : "quiz",
         source_ids: config.sourceIds,
@@ -283,6 +372,22 @@ export async function generateStudySetApi(
         title: title?.trim() || undefined,
       }),
     },
+    workspaceId,
+  );
+}
+
+export async function listStudyJobsApi(workspaceId: string) {
+  return request<ListStudyJobsResponse>(
+    "/study/jobs",
+    { method: "GET" },
+    workspaceId,
+  );
+}
+
+export async function getStudyJobApi(workspaceId: string, jobId: string) {
+  return request<GetStudyJobResponse>(
+    `/study/jobs/${encodeURIComponent(jobId)}`,
+    { method: "GET" },
     workspaceId,
   );
 }

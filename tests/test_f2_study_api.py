@@ -568,7 +568,7 @@ def test_ollama_study_provider_resolves_effective_model_and_custom_runtime_optio
     assert fallback is False
     assert isinstance(provider.adapter, OllamaStudyProvider)
     assert provider.adapter.model == "qwen2.5:3b"
-    assert provider.adapter.timeout_seconds == 180.0
+    assert provider.adapter.timeout_seconds == 420.0
     assert provider.adapter.num_ctx == 6144
     assert provider.adapter.keep_alive == "30m"
 
