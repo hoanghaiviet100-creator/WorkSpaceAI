@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 from backend.core.config import settings
+from backend.core.quota_context import current_account, current_provider
 from backend.core.schemas import DocumentChunk, GeneratedClaim
 from backend.providers.prompts import (
     build_email_prompt,
@@ -136,6 +137,9 @@ class LLMProvider:
         """Returns canonical active provider mode respecting WORKSPACE_OFFLINE_ONLY."""
         if os.getenv("WORKSPACE_OFFLINE_ONLY", "false").strip().lower() == "true":
             return "offline"
+        scoped = current_provider.get()
+        if scoped in ("ollama", "gemini"):
+            return scoped  # the signed-in user's own choice for this request
         mode = (settings.llm_provider or "mock").strip().lower()
         if mode in ("ollama", "gemini", "mock", "offline"):
             return mode
@@ -162,20 +166,29 @@ class LLMProvider:
         online = False
         names: List[str] = []
         try:
+            # A CPU-bound Ollama that is busy generating can take a few seconds to answer /api/tags.
             resp = httpx.get(
                 f"{base_url}/api/tags",
-                timeout=httpx.Timeout(1.0, connect=0.5),
+                timeout=httpx.Timeout(5.0, connect=1.0),
             )
             if resp.status_code == 200:
                 tags = resp.json().get("models", [])
                 names = [m.get("name", "") for m in tags if m.get("name")]
                 online = True
+        except httpx.TimeoutException:
+            # Slow is not offline: keep the last known good answer instead of failing the request.
+            with self._tags_lock:
+                previous = self._tags_cache
+            if previous is not None and previous[1] == base_url and previous[2]:
+                online, names = True, list(previous[3])
         except Exception:
             online = False
             names = []
 
         with self._tags_lock:
-            self._tags_cache = (time.monotonic(), base_url, online, list(names))
+            # Re-check an offline daemon soon instead of pinning "offline" for the whole TTL.
+            cached_at = time.monotonic() if online else time.monotonic() - max(0.0, ttl - 3.0)
+            self._tags_cache = (cached_at, base_url, online, list(names))
         return online, names
 
     def is_ollama_online(self) -> bool:
@@ -231,6 +244,13 @@ class LLMProvider:
                 f"https://generativelanguage.googleapis.com/v1beta/models/"
                 f"{model_name}:generateContent"
             )
+            reservation = None
+            account_id = current_account.get()
+            if account_id and settings.quota_enabled:
+                from backend.services import quota_service  # lazy: avoids an import cycle
+
+                quota_service.acquire_rate_slot(account_id)
+                reservation = quota_service.reserve(account_id, 1, action="gemini_call", model=model_name)
             try:
                 resp = httpx.post(
                     url,
@@ -268,11 +288,15 @@ class LLMProvider:
                         f"Dịch vụ Gemini trả lỗi HTTP {resp.status_code}.",
                     )
             except httpx.TimeoutException:
+                if reservation:  # the request may not have reached Google: do not bill the user
+                    quota_service.refund(reservation)
                 last_err = LLMProviderError(
                     "PROVIDER_TIMEOUT",
                     "Hết thời gian chờ phản hồi từ Gemini. Vui lòng thử lại.",
                 )
             except httpx.HTTPError:
+                if reservation:
+                    quota_service.refund(reservation)
                 last_err = LLMProviderError(
                     "PROVIDER_UNAVAILABLE",
                     "Không kết nối được tới dịch vụ Gemini. Kiểm tra mạng hoặc chuyển sang Ollama.",

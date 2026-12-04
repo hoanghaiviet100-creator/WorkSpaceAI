@@ -89,6 +89,14 @@ export default function AISettings({
     }
   };
 
+  const quota = status?.quota;
+  const quotaText = quota
+    ? `${quota.remaining} Gemini request${quota.remaining === 1 ? "" : "s"} left today · resets in ${
+        quota.resets_in_seconds >= 3600
+          ? `${Math.floor(quota.resets_in_seconds / 3600)}h`
+          : `${Math.max(1, Math.ceil(quota.resets_in_seconds / 60))}m`
+      }`
+    : "";
   const currentProvider = providers.find(
     ({ id }) => id === status?.engine_mode,
   );
@@ -168,6 +176,13 @@ export default function AISettings({
               </button>
             );
           })}
+        {status && quota && (
+          <p className="ai-model-feedback" role="status">
+            {quotaText}
+            {quota.bonus > 0 ? ` (includes ${quota.bonus} bonus)` : ""}. Gemini
+            sends your text to Google; the local model keeps it on this server.
+          </p>
+        )}
         {error && (
           <div className="ai-model-feedback" role="alert">
             {error}
