@@ -1,218 +1,218 @@
-# WorkspaceAI — Intelligent Document Workspace (CSC10014 / 2026)
+# WorkspaceAI
 
-**Track C: Intelligent Document Workspace with Cross-Document Reconciliation & Human-Approved Email Actions**
+WorkspaceAI is a document workspace for asking evidence-grounded questions, creating study materials from uploaded sources, and preparing reviewed email drafts. It is developed for the CSC10014 Computational Thinking course at the Ho Chi Minh City University of Science (HCMUS).
 
-WorkspaceAI is an end-to-end intelligent document platform built for the **CSC10014 Computational Thinking** course at HCMUS (Ho Chi Minh University of Science). The application implements the 7-step computational pipeline:
-$$\text{REQUEST} \longrightarrow \text{UNDERSTAND} \longrightarrow \text{ROUTE} \longrightarrow \text{RETRIEVE / COMPUTE} \longrightarrow \text{REASON} \longrightarrow \text{VERIFY} \longrightarrow \text{RESPOND / ACT}$$
+The application follows this request pipeline:
 
----
-
-## 📧 Feature 3: Context-Aware Email Reporting & Finite State Machine (FSM)
-
-Feature 3 provides human-in-the-loop, cryptographically secured academic and progress email reporting. It is governed by a 100% pure Python standard-library Finite State Machine with SHA-256 tamper detection and duplicate-send prevention.
-
-### FSM State Transitions
 ```text
-  [DRAFT] ──(approve_snapshot)──> [APPROVED] ──(claim)──> [SENDING] ──> [SENT] (Terminal)
-     │                                │                                │
-     │                                ├──(tamper detected)────────────> [DRAFT] (revocation)
-     │                                ├──(auth error)─────────────────> [FAILED]
-     │                                └──(network timeout)────────────> [DELIVERY_UNKNOWN]
+REQUEST -> UNDERSTAND -> ROUTE -> RETRIEVE / COMPUTE -> REASON -> VERIFY -> RESPOND / ACT
 ```
 
-- **`DRAFT`**: Initial mutable draft state created from chat or direct composition.
-- **`APPROVED`**: Cryptographically locked snapshot with a canonical SHA-256 digest over the recipient addresses, exact subject and body, and ordered attachment manifest (ID, version, display name and content hash). Requires explicit human confirmation (`user_confirmed=True`).
-- **`SENT`**: Terminal state. Message accepted by the SMTP relay. Duplicate sends are strictly prohibited (`FSMStateError`).
-- **`FAILED`**: Delivery rejected due to authentication or invalid parameters (`SMTPAuthenticationError`).
-- **`SENDING`** records the atomic SQLite claim before transport. An interrupted worker leaves this draft locked for manual reconciliation.
-- **`DELIVERY_UNKNOWN`**: Network timeout or disconnection during SMTP handoff. In accordance with **NFR-04**, automatic retries are strictly prohibited to prevent duplicate transmission.
+## Features
 
----
+- **Document Q&A (F1):** Upload supported documents, select sources, ask questions, and review claims with page and line citations. Retrieval can use lexical and dense search; citations pass through verification before they are returned.
+- **Study Studio (F2):** Generate quizzes and flashcards from selected sources, then practice and review progress. Study generation can run synchronously for local development or through Redis and an RQ worker when the queue is enabled.
+- **Email assistant (F3):** Prepare an email draft from workspace context, review it, and explicitly approve before dispatch. The default `local_mock` mode simulates delivery. Configure real SMTP delivery only when you intend to send real email.
+- **Accounts and workspaces:** Authentication and workspace-scoped APIs keep documents and study data associated with the active workspace.
 
-### Example API Calls & Expected Responses
+## Quick start with Docker
 
-The hosted API uses a bearer session and an owned workspace. Obtain a token through `POST /api/auth/login` and choose the notebook UUID returned by `GET /api/workspaces`. Set `TOKEN` and `WORKSPACE_ID` for the examples below and use the same workspace UUID in the draft body. The workspace contracts and storage layout are documented in [the integration handoff](docs/WORKSPACE_INTEGRATION.md).
+### Prerequisites
 
-#### 1. Create Email Draft (`POST /api/email/draft`)
-```bash
-curl -X POST -H "Authorization: Bearer ${TOKEN}" -H "X-Workspace-ID: ${WORKSPACE_ID}" http://localhost:8000/api/email/draft \
-  -H "Content-Type: application/json" \
-  -d '{
-    "workspace_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
-    "recipients": ["instructor@hcmus.edu.vn"],
-    "subject": "Sprint Review Request",
-    "body": "We have completed Sprint 3 deliverables.",
-    "citations": ["Project_Brief.pdf (Page 2)"]
-  }'
-```
-*Expected JSON Response (HTTP 200):*
-```json
-{
-  "id": "e4b2c1a0-9f3e-4b2c-8d1a-0f3e4b2c8d1a",
-  "workspace_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
-  "recipients": ["instructor@hcmus.edu.vn"],
-  "subject": "Sprint Review Request",
-  "body": "We have completed Sprint 3 deliverables.",
-  "fsm_state": "DRAFT",
-  "sha256_digest": null,
-  "audit_timestamp": "2026-11-11T16:00:00Z",
-  "citations": ["Project_Brief.pdf (Page 2)"]
-}
+- Docker Desktop or Docker Engine with Docker Compose v2.
+- Internet access on first startup to download the selected Ollama model and container images.
+
+### Start the application
+
+From the repository root, in PowerShell:
+
+```powershell
+docker compose up -d --build
 ```
 
-#### 2. Approve Snapshot & Lock Hash (`POST /api/email/{draft_id}/approve`)
-```bash
-curl -X POST -H "Authorization: Bearer ${TOKEN}" -H "X-Workspace-ID: ${WORKSPACE_ID}" http://localhost:8000/api/email/e4b2c1a0-9f3e-4b2c-8d1a-0f3e4b2c8d1a/approve \
-  -H "Content-Type: application/json" \
-  -d '{
-    "recipients": "instructor@hcmus.edu.vn",
-    "subject": "Sprint Review Request",
-    "body": "We have completed Sprint 3 deliverables.",
-    "user_confirmed": true
-  }'
-```
-*Expected JSON Response (HTTP 200):*
-```json
-{
-  "id": "e4b2c1a0-9f3e-4b2c-8d1a-0f3e4b2c8d1a",
-  "workspace_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
-  "recipients": ["instructor@hcmus.edu.vn"],
-  "subject": "Sprint Review Request",
-  "body": "We have completed Sprint 3 deliverables.",
-  "fsm_state": "APPROVED",
-  "sha256_digest": "a3b89f2d1e4c7b8a5d6e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c",
-  "audit_timestamp": "2026-11-11T16:01:00Z",
-  "citations": ["Project_Brief.pdf (Page 2)"]
-}
+No `.env` file is required for the default Compose configuration. It uses Ollama and selects `qwen3.5:9b`; the `ollama-pull` service downloads that model on first startup. The model is stored in a named Docker volume and remains available when containers are recreated.
+
+Open:
+
+| Service | Address |
+| --- | --- |
+| Web application | <http://localhost:5173> |
+| FastAPI / OpenAPI | <http://localhost:8000/docs> |
+| Runtime status | <http://localhost:8000/api/runtime> |
+| Ollama API | <http://localhost:11434> |
+
+Check services and logs:
+
+```powershell
+docker compose ps
+docker compose logs -f app worker ollama
 ```
 
-#### 3. Send Approved Email (`POST /api/email/{draft_id}/send`)
-```bash
-# Use sha256_digest from the approval response (payload_hash for chat drafts).
-curl -X POST -H "Authorization: Bearer ${TOKEN}" -H "X-Workspace-ID: ${WORKSPACE_ID}" "http://localhost:8000/api/email/e4b2c1a0-9f3e-4b2c-8d1a-0f3e4b2c8d1a/send?reviewed_digest=${APPROVED_DIGEST}"
-```
-*Expected JSON Response (HTTP 200):*
-```json
-{
-  "status": "SENT",
-  "draft_id": "e4b2c1a0-9f3e-4b2c-8d1a-0f3e4b2c8d1a",
-  "dispatch_mode": "local_mock",
-  "sha256_digest": "a3b89f2d1e4c7b8a5d6e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c",
-  "audit_timestamp": "2026-11-11T16:02:00Z",
-  "message": "Email dispatched successfully (Local Mock Mode) to instructor@hcmus.edu.vn."
-}
+Stop the stack while keeping its data:
+
+```powershell
+docker compose down
 ```
 
-#### 4. Query Audit Log (`GET /api/email/audit-log`)
-```bash
-curl -H "Authorization: Bearer ${TOKEN}" -H "X-Workspace-ID: ${WORKSPACE_ID}" http://localhost:8000/api/email/audit-log
-```
-*Expected JSON Response (HTTP 200, PII-redacted):*
-```json
-[
-  {
-    "id": "e4b2c1a0-9f3e-4b2c-8d1a-0f3e4b2c8d1a",
-    "draft_id": "e4b2c1a0-9f3e-4b2c-8d1a-0f3e4b2c8d1a",
-    "workspace_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
-    "fsm_state": "SENT",
-    "state": "SENT",
-    "sha256_digest": "a3b89f2d1e4c7b8a5d6e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c",
-    "audit_timestamp": "2026-11-11T16:02:00Z"
-  }
-]
+Do not add `-v` unless you intend to remove the Compose volumes containing workspace data, Redis data, cached embeddings, and Ollama models.
+
+### Rebuild after changing project code
+
+```powershell
+docker compose up -d --build app worker frontend
 ```
 
----
+The Ollama service uses the upstream `ollama/ollama` image, so rebuilding the application images does not rebuild Ollama. Recreate its container after changing its Compose settings:
 
-## 🧪 Running the Test Suite Locally
-
-### Single-Command Feature 3 Test Suite
-To run the Feature 3 unit and integration test suite:
-```bash
-python -m unittest tests/test_feature3_email_backend.py
-```
-Or using the Makefile target:
-```bash
-make test
+```powershell
+docker compose up -d --force-recreate ollama
 ```
 
-### Full Single-Touch Verification Suite (`verify.py`)
-To run the automated 3-step verification (AST Syntax Check, R2 Stdlib Purity Gate, Pytest Suite):
-```bash
+### Override the default provider or model
+
+Create `.env` only when you want to override Compose defaults:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Set `LLM_PROVIDER` and the relevant model or API-key setting in `.env`. For example, set `OLLAMA_MODEL=qwen2.5:7b` to select that Ollama model. Then run the one-shot pull service and recreate the API and worker containers:
+
+```powershell
+docker compose run --rm ollama-pull
+docker compose up -d --force-recreate app worker
+```
+
+For Gemini, set `LLM_PROVIDER=gemini` and a valid `GEMINI_API_KEY`, then recreate `app` and `worker`. Configuration-only changes do not require rebuilding the images. A signed-in user preference, when set in the application, can override the server's default provider.
+
+## Local development without Docker
+
+### Requirements
+
+- Python 3.12 (the Docker backend image uses Python 3.12).
+- Node.js 22 or later and pnpm.
+- Ollama running locally if using the Ollama provider. Redis is optional for synchronous study generation.
+
+### Backend
+
+From the repository root:
+
+```powershell
+Copy-Item .env.example .env
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+```
+
+Set `LLM_PROVIDER` and the corresponding provider settings in `.env`. For a local Ollama instance, use `OLLAMA_BASE_URL=http://localhost:11434` and set `OLLAMA_MODEL` to an installed model. To use Gemini, set `LLM_PROVIDER=gemini` and provide a valid `GEMINI_API_KEY`.
+
+Start the API:
+
+```powershell
+uvicorn backend.main:app --reload --port 8000
+```
+
+### Frontend
+
+In a second PowerShell window:
+
+```powershell
+Set-Location frontend
+pnpm install --frozen-lockfile
+pnpm dev
+```
+
+Vite serves the frontend on port 5173 by default and proxies `/api` requests to the backend on port 8000.
+
+### Optional asynchronous F2 worker
+
+For synchronous local study generation, leave `REDIS_URL` empty. To use the background queue, start Redis, set `REDIS_URL` in `.env` (for example, `redis://localhost:6379/0`), then start the worker from the repository root in another terminal:
+
+```powershell
+python -m backend.workers.study_worker
+```
+
+## Configuration
+
+The main settings are read from `.env`; never commit secrets.
+
+| Variable | Purpose |
+| --- | --- |
+| `LLM_PROVIDER` | `ollama`, `gemini`, or `mock` |
+| `OLLAMA_BASE_URL` | Ollama URL; use `http://ollama:11434` inside Compose or `http://localhost:11434` for local development |
+| `OLLAMA_MODEL` | Chat and study model to use |
+| `GEMINI_API_KEY` | Required when using Gemini |
+| `GEMINI_MODEL` | Gemini model name |
+| `REDIS_URL` | Enables asynchronous F2 jobs when Redis is available; empty means synchronous mode outside Compose |
+| `EMAIL_DISPATCH_MODE` | Keep `local_mock` for simulated delivery; configure real dispatch deliberately |
+| `DATABASE_TYPE` | `sqlite` by default; `mysql` is optional |
+
+See [.env.example](.env.example) for the full list of settings. The Compose configuration uses the internal service URL `http://ollama:11434` for the backend, and accepts `OLLAMA_DOCKER_URL` if Ollama runs on the host instead.
+
+## Supported documents and limits
+
+The document upload API accepts text-based PDF, TXT, Markdown (`.md`), and CSV files, up to 10 MiB per file. Scanned PDFs need OCR before upload. Public URLs can also be imported when the backend can reach them.
+
+## API overview
+
+FastAPI's interactive API reference is available at <http://localhost:8000/docs>. Main endpoints include:
+
+| Endpoint | Purpose |
+| --- | --- |
+| `/api/auth/*`, `/api/workspaces` | Account sessions and workspaces |
+| `/api/documents/*` | Upload, select, inspect, rename, and remove sources |
+| `POST /api/chat` | Evidence-grounded question answering and supported chat actions |
+| `/api/study/*` | Quiz/flashcard generation, jobs, and practice |
+| `/api/email/*` | Email generation, review, approval, dispatch, and audit |
+| `/api/runtime` | Provider, model, and runtime status |
+| `/api/health` | Backend storage readiness |
+
+Workspace-scoped operations use the authentication and workspace context described in [Workspace integration](docs/WORKSPACE_INTEGRATION.md).
+
+## Testing and build
+
+Run the backend verification suite from the repository root:
+
+```powershell
 python verify.py
 ```
 
----
+Run frontend tests and create a production build:
 
-## 🚀 Quick Start with Docker (Recommended)
-
-You can run the entire WorkspaceAI platform (FastAPI Backend + React/Vite UI + Local Ollama LLM) with a single command without installing dependencies locally.
-
-### 1. Prerequisites
-- [Docker](https://docs.docker.com/get-docker/) & [Docker Compose](https://docs.docker.com/compose/) installed and running.
-
-### 2. Configure Environment (Optional)
-```bash
-cp .env.example .env
-# Default settings work out-of-the-box (uses local Ollama or fallback smart synthesizer)
+```powershell
+Set-Location frontend
+pnpm test
+pnpm build
 ```
 
-### 3. Build & Run
-```bash
-docker compose up --build
+## Repository layout
+
+```text
+backend/
+  algorithms/     Deterministic verification, grading, reconciliation, and workflow logic
+  api/            FastAPI routers and request boundaries
+  core/           Configuration, schemas, and guardrails
+  database/       Models, SQLite setup, and migrations
+  providers/      LLM, embedding, and queue integrations
+  repositories/   Workspace, document, study, and draft persistence
+  services/       Application workflows
+  workers/        Background study worker
+frontend/
+  src/            React and TypeScript application
+  tests/          Frontend tests
+  Dockerfile       Vite build served by Nginx
+  README.md        Frontend-specific notes
+  package.json     Frontend scripts and dependencies
+docs/             Project, integration, and F2 guides
+tests/            Backend unit and integration tests
+docker-compose.yml Local multi-service stack
+Dockerfile        FastAPI backend and study worker image
+verify.py         Backend verification entry point
 ```
 
-Once started:
-- 🌐 **Interactive Web UI (React + Vite):** [http://localhost:5173](http://localhost:5173)
-- 📖 **API Docs & Swagger UI (FastAPI):** [http://localhost:8000/docs](http://localhost:8000/docs)
-- 🦙 **Ollama LLM Engine:** [http://localhost:11434](http://localhost:11434)
+## More documentation
 
----
-
-## 💻 Manual Local Setup (Without Docker)
-
-### 1. Environment & Dependencies
-```bash
-python -m venv .venv
-
-# On Windows:
-.venv\Scripts\activate
-# On Linux/macOS:
-source .venv/bin/activate
-
-pip install -r requirements.txt
-```
-
-### 2. Configure `.env`
-```bash
-cp .env.example .env
-```
-Choose `LLM_PROVIDER`:
-- `mock`: 100% offline deterministic test mode (zero setup needed)
-- `ollama`: Local Qwen2.5 / Llama models via Ollama
-- `gemini`: Cloud Gemini API (requires `GEMINI_API_KEY`)
-
-### 3. Start Services
-- **Backend (FastAPI):**
-  ```bash
-  uvicorn backend.main:app --reload --port 8000
-  ```
-- **Frontend (React + Vite):**
-  ```bash
-  cd frontend
-  pnpm install
-  pnpm dev
-  ```
-
----
-
-## 📂 Core Architecture & Features
-
-| Feature | Scope & Algorithms | Core Files |
-|---|---|---|
-| **Feature 1: Evidence-Grounded Q&A** | Ingestion (PDF/TXT/MD), SHA-256 deduplication, Hybrid RRF retrieval (BM25 + Dense), 5-step strict Citation Verifier ($S_{verify} \ge \theta_{match}$), Table-of-Contents penalty | `backend/services/document_service.py`<br>`backend/services/qa_service.py`<br>`backend/algorithms/citation_verifier.py`<br>`backend/repositories/workspace_repository.py` |
-| **Feature 2: Cross-Document Reconciliation** | Pure stdlib reconciliation: Missing Requirements ($O(N)$), Redundant Tasks ($O(M)$), Inconsistent Specs ($O(N \cdot M)$), Task Drift (Jaccard similarity) | `backend/algorithms/reconciliation.py`<br>`backend/services/reconciliation_service.py` |
-| **Feature 3: Context-Aware Email Assistant** | 100% Pure stdlib Finite State Machine (`DRAFT` $\to$ `APPROVED` $\to$ `SENT`), canonical SHA-256 draft integrity lock, duplicate-send prevention, Gmail SMTP TLS dispatch with NFR-04 unknown delivery protection | `backend/algorithms/email_state_machine.py`<br>`backend/services/email_service.py`<br>`backend/api/email_routes.py` |
-| **Safeguards & Guardrails** | Prompt injection detection ($R_7$), recipient validation, untrusted context framing | `backend/core/guardrails.py`<br>`backend/services/router_service.py` |
-
-For detailed architectural specification, see [`WORKSPACEAI_PROJECT_ARCHITECTURE_AND_STATUS_REPORT.md`](WORKSPACEAI_PROJECT_ARCHITECTURE_AND_STATUS_REPORT.md).
+- [Workspace integration contract](docs/WORKSPACE_INTEGRATION.md)
+- [F2 manual UI guide](docs/f2/F2_MANUAL_UI.md)
+- [F2 provider notes](docs/f2/F2_AI_PROVIDERS.md)
+- [F2 structured quiz contract](docs/f2/F2_STRUCTURED_QUIZ.md)
