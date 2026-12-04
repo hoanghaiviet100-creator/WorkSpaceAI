@@ -311,6 +311,7 @@ class LLMProvider:
         enforce_json: bool = False,
         *,
         raise_on_error: bool = False,
+        response_schema: Optional[dict] = None,
     ) -> Optional[str]:
         """
         Calls local Ollama instance with configured optimization options.
@@ -339,7 +340,7 @@ class LLMProvider:
             },
         }
         if enforce_json:
-            payload["format"] = "json"
+            payload["format"] = response_schema or "json"
 
         try:
             resp = httpx.post(
@@ -381,11 +382,12 @@ class LLMProvider:
                 )
         return None
 
-    def _call_selected_provider(self, prompt: str, enforce_json: bool = False) -> str:
+    def _call_selected_provider(self, prompt: str, enforce_json: bool = False, response_schema: Optional[dict] = None) -> str:
         """Strictly invokes only the selected provider without cross-provider cloud fallback."""
         mode = self.active_provider_mode()
         if mode == "ollama":
-            res = self.call_ollama(prompt, enforce_json=enforce_json, raise_on_error=True)
+            options = {"response_schema": response_schema} if response_schema is not None else {}
+            res = self.call_ollama(prompt, enforce_json=enforce_json, raise_on_error=True, **options)
             if not res:
                 raise LLMProviderError("PROVIDER_INVALID_RESPONSE", "Ollama không trả về dữ liệu.")
             return res
@@ -573,7 +575,17 @@ class LLMProvider:
         mode = self.active_provider_mode()
         if mode in ("ollama", "gemini"):
             prompt = build_summary_prompt(doc_name, chunks)
-            return self._call_selected_provider(prompt, enforce_json=False)
+            schema = {"type": "object", "required": ["points"], "properties": {
+                "points": {"type": "array", "maxItems": 5, "items": {
+                    "type": "object", "additionalProperties": False,
+                    "properties": {
+                        "source": {"type": "string", "enum": [f"S{i}" for i in range(1, len(chunks) + 1)]},
+                        "text": {"type": "string"},
+                    },
+                    "required": ["source", "text"],
+                }},
+            }}
+            return self._call_selected_provider(prompt, enforce_json=True, response_schema=schema)
 
         # Deterministic offline/mock summary constructed strictly from actual chunks (zero demo hardcoding or invented numbers)
         sections: List[str] = []

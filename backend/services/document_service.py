@@ -84,6 +84,16 @@ class DocumentService:
 
         for page_idx, page in enumerate(reader.pages, start=1):
             extracted = page.extract_text() or ""
+            words_per_line = [len(line.split()) for line in extracted.splitlines() if line.strip()]
+            if len(words_per_line) >= 30 and sum(words_per_line) < 2 * len(words_per_line):
+                # Some PDF generators position each word independently. Reconstruct
+                # visual lines before assigning chunk boundaries and citation locators.
+                try:
+                    layout = page.extract_text(extraction_mode="layout")
+                except (ValueError, TypeError, IndexError, KeyError):
+                    layout = ""
+                if layout and len(layout.split()) >= 0.85 * sum(words_per_line):
+                    extracted = "\n".join(line.strip() for line in layout.splitlines())
             cleaned = self._clean_page_lines(extracted)
             if cleaned.strip():
                 has_any_text = True

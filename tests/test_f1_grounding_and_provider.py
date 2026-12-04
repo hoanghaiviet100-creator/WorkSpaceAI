@@ -1,5 +1,5 @@
 import json
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 import pytest
@@ -9,7 +9,9 @@ from backend.core.config import settings
 from backend.core.schemas import DocumentChunk, DocumentMetadata, GeneratedClaim
 from backend.providers.llm_provider import GroundedQABundle, LLMProvider, LLMProviderError
 from backend.repositories.workspace_repository import WorkspaceRepository
+from backend.services.document_service import DocumentService
 from backend.services.qa_service import QAService, _is_full_document_summary_request
+from backend.services.summary_context import representative_passages, summary_evidence
 
 
 def _make_repo_with_chunks(docs_spec):
@@ -317,7 +319,7 @@ def test_conflict_disclosure_and_dynamic_suggestions_and_long_doc_batches(monkey
         assert "lab 06" not in low
         assert "phương trình" not in low
 
-    # 3. Long document (>10 chunks) hierarchical batching reaches page 12 under LLM provider mode
+    # One document-level synthesis sees both ends and rejects invented or empty evidence.
     monkeypatch.setattr(settings, "llm_provider", "ollama")
 
     class CountingProvider(LLMProvider):
@@ -328,17 +330,41 @@ def test_conflict_disclosure_and_dynamic_suggestions_and_long_doc_batches(monkey
         def generate_summary(self, doc_name, chunks):
             pages = sorted({c.page_number for c in chunks})
             self.seen_pages.append(pages)
-            lines = [f"#### Mục trang {pages[0]}-{pages[-1]}"]
-            for c in chunks[:2]:
-                lines.append(f"- **[Trang {c.page_number}]**: {c.text.strip()}")
-            return "\n".join(lines)
+            fact = {"text": chunks[0].text, "source": "S1", "quote": chunks[0].text}
+            return json.dumps({"points": [
+                fact, fact, {"text": "[Trang 1, Dòng 1-2]:", "source": "S1", "quote": chunks[0].text},
+                {"text": "Invented finding.", "source": "S999"},
+            ]})
 
     cp = CountingProvider()
     long_service = QAService(repository=repo, provider=cp)
     res_long = long_service.summarize_document("Ops_Handbook.pdf")
     assert res_long["status"] == "SUMMARY_GENERATED"
-    all_pages_summarized = {p for batch in cp.seen_pages for p in batch}
-    assert 12 in all_pages_summarized
+    assert len(cp.seen_pages) == 1
+    assert cp.seen_pages[0][0] == 1 and cp.seen_pages[0][-1] == 12
+    assert len(res_long["validated_claims"]) == 1
+    assert res_long["answer"].count("Tiêu chuẩn kiểm tra") == 1
+    assert "Invented" not in res_long["answer"]
+
+
+def test_fragmented_pdf_uses_visual_lines_and_old_imports_keep_citation_coordinates():
+    lines = ["Reviewing the evidence for the proposed system."] * 8
+    fragmented = "\n\n".join(" ".join(lines).split())
+    service = DocumentService(repository=WorkspaceRepository())
+    with patch("backend.services.document_service.pypdf.PdfReader") as reader:
+        page = Mock()
+        page.extract_text.side_effect = [fragmented, "\n".join(lines)]
+        reader.return_value.pages = [page]
+        assert service.parse_pdf_pages("report.pdf", b"pdf") == [(1, "\n".join(lines))]
+        page.extract_text.assert_called_with(extraction_mode="layout")
+
+    old_chunks = service.build_page_chunks("report", "report.pdf", 1, fragmented, "v1", "h")
+    spans = summary_evidence(representative_passages(old_chunks))
+    assert spans
+    for span in spans:
+        assert " ".join(span.text.split()) in " ".join(lines)
+        original = fragmented.splitlines()[span.start_line - 1:span.end_line]
+        assert span.text == "\n".join(original)
 
 
 def test_unaccented_summary_routing_and_line_prefix_excerpt_cleanup(monkeypatch):
