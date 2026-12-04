@@ -650,7 +650,8 @@ test("model selection sends a provider only; credentials stay on the server", as
   try {
     await api.selectProvider("ollama");
     await api.selectProvider("gemini");
-    assert.equal(calls[0].url, "/api/runtime/provider");
+    assert.equal(calls[0].url, "/api/runtime/preference");
+    assert.equal(calls[0].init.method, "PUT");
     assert.deepEqual(JSON.parse(calls[0].init.body), { provider: "ollama" });
     assert.deepEqual(JSON.parse(calls[1].init.body), { provider: "gemini" });
     const screen = readFileSync(resolve("src/AISettings.tsx"), "utf8");

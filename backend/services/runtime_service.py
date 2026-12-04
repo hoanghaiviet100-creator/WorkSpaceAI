@@ -6,7 +6,34 @@ from backend.providers.study_queue import get_default_study_queue
 
 
 class RuntimeService:
-    def get_status(self) -> Dict[str, Any]:
+    def get_status(self, user: dict | None = None) -> Dict[str, Any]:
+        status = self._server_status()
+        if user is None:
+            return status
+        # Overlay the signed-in user's own choice and allowance on the server-wide default.
+        from backend.api.ai_context import effective_provider
+        from backend.services import quota_service
+
+        choice = effective_provider(user)
+        if choice and not status["offline_only"]:
+            status["engine_mode"] = choice
+            status["model"] = settings.gemini_model if choice == "gemini" else settings.ollama_model
+        status["preferred_provider"] = user.get("preferred_provider") or ""
+        status["quota"] = quota_service.status(user["id"]) if settings.quota_enabled else None
+        return status
+
+    def set_preference(self, user: dict, provider: str) -> Dict[str, Any]:
+        from backend.repositories import account_repository as accounts
+
+        if provider not in ("ollama", "gemini", "default"):
+            raise ValueError("Unknown provider.")
+        if provider == "gemini" and not llm_provider.is_gemini_configured():
+            raise PermissionError("Gemini is not configured on this server.")
+        stored = "" if provider == "default" else provider
+        accounts.set_preferred_provider(user["id"], stored)
+        return self.get_status({**user, "preferred_provider": stored})
+
+    def _server_status(self) -> Dict[str, Any]:
         offline_only = os.getenv("WORKSPACE_OFFLINE_ONLY", "false").lower() == "true"
         provider = settings.llm_provider.lower()
         if offline_only:

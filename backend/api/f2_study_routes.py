@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import logging
+import os
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -16,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from backend.api.identity import User, WorkspaceId
 from backend.api.workspace import ScopedRepository
 from backend.core.config import settings
+from backend.services import quota_service
 from backend.core.f2_practice_schemas import (
     FlashcardBackView,
     FlashcardFrontView,
@@ -716,10 +718,22 @@ def generate_study_set(
             source_ids=selected_doc_ids,
             source_snapshot_digest=digest,
         )
+        # Study jobs run in a worker on the server-wide provider, so bill the requester up front
+        # when that provider is Gemini; the reservation is returned if no new job is created.
+        reservation = None
+        if settings.quota_enabled and (settings.llm_provider or "").lower() == "gemini" \
+                and os.getenv("WORKSPACE_OFFLINE_ONLY", "false").lower() != "true":
+            reservation = quota_service.reserve(
+                context.learner_id, settings.quota_study_job_cost, action="study_job", model=settings.gemini_model
+            )
         try:
             job, created = store.enqueue_or_get_job(candidate)
         except StudyJobConflictError as exc:
+            if reservation:
+                quota_service.refund(reservation)
             raise _study_error_to_http(exc.code, exc.message) from exc
+        if reservation and not created:
+            quota_service.refund(reservation)
 
         if created:
             try:

@@ -46,6 +46,16 @@ class Settings:
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
     gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-flash-lite-latest")
     
+    # Shared Gemini free-tier budget. Google does not publish fixed free-tier numbers: read the live
+    # values for your project in Google AI Studio and set them here.
+    quota_enabled: bool = os.getenv("QUOTA_ENABLED", "true").lower() == "true"
+    gemini_free_rpd: int = int(os.getenv("GEMINI_FREE_RPD", "250"))   # requests per day, whole project
+    gemini_free_rpm: int = int(os.getenv("GEMINI_FREE_RPM", "10"))    # requests per minute, whole project
+    quota_expected_users: int = max(1, int(os.getenv("QUOTA_EXPECTED_USERS", "10")))
+    quota_headroom: float = min(0.9, max(0.0, float(os.getenv("QUOTA_HEADROOM", "0.2"))))
+    quota_queue_wait_seconds: float = float(os.getenv("QUOTA_QUEUE_WAIT_SECONDS", "15"))
+    quota_study_job_cost: int = max(1, int(os.getenv("QUOTA_STUDY_JOB_COST", "5")))
+
     # Retrieval relevance threshold (tau_rel)
     retrieval_min_score: float = float(os.getenv("RETRIEVAL_MIN_SCORE", "0.35"))
     tau_rel: float = float(os.getenv("TAU_REL", os.getenv("RETRIEVAL_MIN_SCORE", "0.35")))

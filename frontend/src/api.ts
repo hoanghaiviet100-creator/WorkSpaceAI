@@ -18,8 +18,18 @@ export const apiConfig = {
 };
 export const apiFor = (workspaceId: string) =>
   apiConfig.enabled && /^[A-Za-z0-9_-]{1,64}$/.test(workspaceId);
+export type QuotaStatus = {
+  limit: number;
+  used: number;
+  bonus: number;
+  remaining: number;
+  resets_in_seconds: number;
+  pool_remaining: number;
+};
 export type RuntimeStatus = {
   status: string;
+  preferred_provider?: "" | "ollama" | "gemini";
+  quota?: QuotaStatus | null;
   engine_mode: "offline" | "ollama" | "gemini";
   gemini_configured: boolean;
   model: string | null;
@@ -40,8 +50,12 @@ export type RuntimeStatus = {
     configured: boolean;
   }[];
 };
+// Each signed-in user picks their own model; this never changes anyone else's.
 export const selectProvider = (provider: "ollama" | "gemini") =>
-  request<RuntimeStatus>("/runtime/provider", json({ provider }));
+  request<RuntimeStatus>("/runtime/preference", {
+    ...json({ provider }),
+    method: "PUT",
+  });
 export const getRuntimeStatus = () => request<RuntimeStatus>("/runtime");
 export class ApiError extends Error {
   constructor(
@@ -96,6 +110,7 @@ export const whoAmI = () =>
     gmail_send_authorized?: boolean;
     email_verified?: boolean;
     email_verification_required?: boolean;
+    is_admin?: boolean;
   }>("/auth/me");
 export const verifyEmail = (token: string) =>
   request("/auth/verify-email", json({ token }));

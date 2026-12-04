@@ -9,8 +9,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.responses import JSONResponse
+from backend.api.ai_context import bind_ai_context
 from backend.api.request_limits import RequestSizeLimit
+from backend.services.quota_service import QuotaExceeded
 from backend.api.identity import router as identity_router
 from backend.api.chat_routes import handle_user_request, router as chat_router
 from backend.api.document_routes import router as document_router
@@ -47,11 +50,21 @@ app.add_middleware(RequestSizeLimit)
 
 # Include API Routers
 app.include_router(identity_router)
-app.include_router(chat_router)
-app.include_router(email_router)
-app.include_router(document_router)
+ai_scope = [Depends(bind_ai_context)]
+app.include_router(chat_router, dependencies=ai_scope)
+app.include_router(email_router, dependencies=ai_scope)
+app.include_router(document_router, dependencies=ai_scope)
 app.include_router(runtime_router)
-app.include_router(study_router)
+app.include_router(study_router, dependencies=ai_scope)
+
+
+@app.exception_handler(QuotaExceeded)
+def quota_exceeded_handler(_request, exc: QuotaExceeded):
+    return JSONResponse(
+        {"detail": exc.message, "code": "QUOTA_EXCEEDED", "kind": exc.kind, "retry_after": exc.retry_after},
+        status_code=429,
+        headers={"Retry-After": str(max(1, exc.retry_after))},
+    )
 
 
 @app.get("/api/health", include_in_schema=False)

@@ -44,11 +44,11 @@ def catalog():
             db.executescript((migrations_dir / "001_owned_workspaces.sql").read_text(encoding="utf-8"))
         version = db.execute("SELECT max(version) FROM workspace_migrations").fetchone()[0]
         for target, name in ((2, "002_oauth_accounts.sql"), (3, "003_oauth_login_codes.sql"),
-                             (4, "004_account_security.sql")):
+                             (4, "004_account_security.sql"), (5, "005_ai_quota.sql")):
             if version == target - 1:
                 db.executescript((migrations_dir / name).read_text(encoding="utf-8"))
                 version = target
-        if version != 4:
+        if version != 5:
             raise RuntimeError("Unsupported workspace catalog version.")
         yield db
 
@@ -130,6 +130,11 @@ def consume_auth_token(token, purpose) -> str | None:
         return row["account_id"]
 
 
+def set_preferred_provider(account_id, provider: str):
+    with catalog() as db:
+        db.execute("UPDATE accounts SET preferred_provider=? WHERE id=?", (provider, account_id))
+
+
 def set_admin(email, is_admin) -> bool:
     with catalog() as db:
         return db.execute("UPDATE accounts SET is_admin=? WHERE email=?", (1 if is_admin else 0, email)).rowcount == 1
@@ -159,7 +164,7 @@ def issue_session(user_id, remember):
 
 def session_user(token):
     with catalog() as db:
-        return db.execute("""SELECT a.id,a.name,a.email,a.is_admin,a.email_verified FROM accounts a JOIN sessions s
+        return db.execute("""SELECT a.id,a.name,a.email,a.is_admin,a.email_verified,a.preferred_provider FROM accounts a JOIN sessions s
                              ON a.id=s.account_id WHERE digest=? AND expires>?""",
                           (sha256(token.encode()).digest(), int(time.time()))).fetchone()
 
