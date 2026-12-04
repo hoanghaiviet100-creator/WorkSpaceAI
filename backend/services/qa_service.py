@@ -1,3 +1,4 @@
+import json
 import re
 import unicodedata
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -13,6 +14,7 @@ from backend.core.config import settings
 from backend.core.schemas import CitationVerificationResult, DocumentChunk, GeneratedClaim, RouteType
 from backend.providers.embedding_provider import embedding_provider
 from backend.providers.llm_provider import LLMProvider, LLMProviderError, llm_provider
+from backend.services.summary_context import representative_passages, summary_anchor, summary_evidence
 from backend.repositories.workspace_repository import WorkspaceRepository, workspace_repository
 
 
@@ -361,6 +363,50 @@ def _best_quote_line(claim_text: str, chunk: DocumentChunk) -> str:
     )
 
 
+def parse_summary_points(summary: str, passages: list[DocumentChunk]) -> list[GeneratedClaim]:
+    """Bind each proposed sentence to an exact span in its named passage."""
+    try:
+        data = json.loads(summary)
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or not isinstance(data.get("points"), list):
+        raise LLMProviderError("PROVIDER_INVALID_RESPONSE", "Mô hình trả về bản tóm tắt sai định dạng.")
+
+    claims = []
+    seen = set()
+    sources = {f"S{i}": chunk for i, chunk in enumerate(passages, 1)}
+    # A model can skip the purpose and conclusions even when the author labels
+    # them explicitly. Keep up to four of those short, verbatim statements.
+    anchors = [key for key, c in sources.items() if summary_anchor(c, passages[0].page_number)][:4]
+    candidates = [{"text": " ".join(sources[k].text.split()).lstrip("●• "), "source": k} for k in anchors]
+    for item in data["points"]:
+        if not isinstance(item, dict) or not all(isinstance(item.get(k), str) for k in ("text", "source")):
+            continue
+        if item["source"].strip() not in anchors:
+            candidates.append(item)
+    for item in candidates:
+        text = " ".join(item["text"].split())
+        key = text.casefold().strip(" .")
+        chunk = sources.get(item["source"].strip())
+        source_key = (key, item["source"].strip())
+        if not chunk or source_key in seen or not re.search(r"[^\W\d_]", text):
+            continue
+        if re.fullmatch(r"[\s\W]*(?:Trang|Page)\s+\d+[\s\W]*(?:(?:Dòng|Lines?)\s+[\d\W]+)?", text, re.I):
+            continue
+        terms = set(re.findall(r"\w+", key))
+        source_terms = set(re.findall(r"\w+", chunk.text.casefold()))
+        if len(terms & source_terms) < min(3, len(terms)):
+            continue
+        seen.add(source_key)
+        claims.append(GeneratedClaim(
+            claim_text=text, evidence_quote=chunk.text, cited_doc_id=chunk.doc_id,
+            cited_page=chunk.page_number, cited_start_line=chunk.start_line,
+            cited_end_line=chunk.end_line,
+            doc_version=chunk.doc_version, doc_hash=chunk.doc_hash,
+        ))
+    return sorted(claims, key=lambda c: (c.cited_page, c.cited_start_line or 1))
+
+
 def parse_summary_into_section_claims(
     summary_text: str, chunks: List[DocumentChunk]
 ) -> List[GeneratedClaim]:
@@ -676,44 +722,20 @@ class QAService:
 
         doc_name = chunks[0].doc_name
         mode = self.provider.active_provider_mode()
+        model_summary = mode in ("ollama", "gemini")
         unread_note = ""
-
         try:
-            if mode in ("ollama", "gemini") and len(chunks) > 8:
-                # Hierarchical batching for long documents (up to 4 batches = 32 chunks across start/mid/end)
-                batch_size = 8
-                max_batches = 4
-                total_batches = (len(chunks) + batch_size - 1) // batch_size
-                if total_batches <= max_batches:
-                    selected_batches = [
-                        chunks[i * batch_size : (i + 1) * batch_size]
-                        for i in range(total_batches)
-                    ]
-                else:
-                    # Cover beginning, evenly spaced middle sections, and the end of the document
-                    indices = [0, total_batches // 3, (2 * total_batches) // 3, total_batches - 1]
-                    seen_b = set()
-                    selected_batches = []
-                    for bi in indices:
-                        if bi not in seen_b:
-                            seen_b.add(bi)
-                            selected_batches.append(chunks[bi * batch_size : (bi + 1) * batch_size])
-                    unread_pages = sorted({
-                        c.page_number
-                        for bi in range(total_batches) if bi not in seen_b
-                        for c in chunks[bi * batch_size : (bi + 1) * batch_size]
-                    })
-                    if unread_pages:
-                        unread_note = (
-                            f"\n\n> **Lưu ý phạm vi:** Tài liệu dài {len(chunks)} đoạn; "
-                            f"các trang chưa đưa vào tóm tắt chi tiết gồm trang {', '.join(map(str, unread_pages[:10]))}"
-                            + ("..." if len(unread_pages) > 10 else ".")
-                        )
-
-                batch_summaries = [self.provider.generate_summary(doc_name, batch) for batch in selected_batches]
-                summary_text = "\n\n---\n\n".join(batch_summaries) + unread_note
+            if model_summary:
+                passages = summary_evidence(representative_passages(chunks))
+                summary_text = self.provider.generate_summary(doc_name, passages)
+                raw_section_claims = parse_summary_points(summary_text, passages)
+                sampled_pages = {c.page_number for c in passages}
+                page_count = len({c.page_number for c in chunks})
+                if len(sampled_pages) < page_count:
+                    unread_note = f"\n\nTóm tắt dựa trên các đoạn đại diện ở {len(sampled_pages)}/{page_count} trang có văn bản."
             else:
                 summary_text = self.provider.generate_summary(doc_name, chunks)
+                raw_section_claims = parse_summary_into_section_claims(summary_text, chunks)
         except LLMProviderError as exc:
             return {
                 "route": RouteType.QA_FLOW,
@@ -729,7 +751,6 @@ class QAService:
                 "grounding_score": 0.0,
             }
 
-        raw_section_claims = parse_summary_into_section_claims(summary_text, chunks)
         verified_claims, flagged_claims, grounding_score = self._verify_claims_two_stage(
             raw_section_claims,
             self.repository.build_page_lookup(),
@@ -754,7 +775,15 @@ class QAService:
         final_summary = summary_text
         partial_evidence = bool(flagged_claims)
         missing_aspects: List[str] = []
-        if partial_evidence:
+        if model_summary:
+            # An unsupported reference must not hide a later, valid citation
+            # for the same sentence. Deduplicate the prose after verification.
+            unique_claims = {}
+            for claim in verified_claims:
+                unique_claims.setdefault(claim.claim_text.casefold().strip(" ."), claim)
+            verified_claims = list(unique_claims.values())
+            final_summary = "\n\n".join(c.claim_text for c in verified_claims) + unread_note
+        elif partial_evidence:
             grouped_sections: Dict[str, List[str]] = {}
             for c in verified_claims:
                 sec_key = c.section or ""
@@ -764,6 +793,7 @@ class QAService:
                 joined_body = "\n".join(body_lines)
                 rebuilt_parts.append(f"#### {sec_key}\n{joined_body}" if sec_key else joined_body)
             final_summary = "\n\n".join(rebuilt_parts) + unread_note
+        if partial_evidence:
             missing_aspects = [
                 f"Đã loại {len(flagged_claims)} mục tóm tắt không vượt qua kiểm chứng nguồn."
             ]

@@ -79,13 +79,51 @@ test("f2-study-api maps server quiz without leaking answer keys prior to submiss
   assert.deepEqual(mapped.items[0].optionIds, ["A", "B"]);
 });
 
+test("f2-study-api maps StudyJobPayload for F5 recovery and generates Idempotency-Key requests cleanly", async () => {
+  const f2Api = await import(tsUrl("f2-study-api"));
+  const job = {
+    job_id: "job-async-1",
+    workspace_id: "ws-1",
+    kind: "quiz",
+    title: "Cold Chain Quiz",
+    status: "PROCESSING",
+    set_id: null,
+    config: {
+      kind: "quiz",
+      source_ids: ["doc-1"],
+      count: 6,
+      difficulty: "challenge",
+      focus: "definitions",
+      language: "en",
+      style: "cloze",
+    },
+    source_ids: ["doc-1"],
+    source_snapshot_digest: "c".repeat(64),
+    error_code: null,
+    error_message: null,
+    created_at: "2026-12-03T00:00:00Z",
+    updated_at: "2026-12-03T00:00:05Z",
+  };
+  const restored = f2Api.mapJobToPendingStudySet(job);
+  assert.equal(restored.backendJobId, "job-async-1");
+  assert.equal(restored.status, "generating");
+  assert.equal(restored.config.difficulty, "hard");
+  assert.equal(restored.config.language, "en");
+  assert.equal(restored.config.style, "cloze");
+});
+
 test("Studio.tsx and StudySession.tsx integrate F2 backend API and keep honest verification badges", () => {
   const studioSrc = readFileSync(resolve("src/Studio.tsx"), "utf8");
   assert.match(studioSrc, /generateStudySetApi/);
   assert.match(studioSrc, /listStudySetsApi/);
+  assert.match(studioSrc, /listStudyJobsApi/);
+  assert.match(studioSrc, /getStudyJobApi/);
   assert.match(studioSrc, /renameStudySetApi/);
   assert.match(studioSrc, /deleteStudySetApi/);
   assert.match(studioSrc, /offlineExtractive:\s*true/);
+
+  const f2ApiSrc = readFileSync(resolve("src/f2-study-api.ts"), "utf8");
+  assert.match(f2ApiSrc, /Idempotency-Key/);
 
   const sessionSrc = readFileSync(resolve("src/StudySession.tsx"), "utf8");
   assert.match(sessionSrc, /startStudyPracticeApi/);

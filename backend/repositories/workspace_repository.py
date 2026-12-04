@@ -809,9 +809,11 @@ class WorkspaceRepository:
         for (doc_id, page_num), lines_dict in page_lines_map.items():
             sorted_line_nos = sorted(lines_dict.keys())
             if sorted_line_nos:
-                clean_page_text = "\n".join(lines_dict[ln] for ln in sorted_line_nos)
                 min_line = sorted_line_nos[0]
                 max_line = sorted_line_nos[-1]
+                # Preserve physical line numbers even when ingestion trimmed blank
+                # lines between chunks. The evidence viewer uses these coordinates.
+                clean_page_text = "\n".join(lines_dict.get(ln, "") for ln in range(1, max_line + 1))
             else:
                 clean_page_text = ""
                 min_line, max_line = 1, 1

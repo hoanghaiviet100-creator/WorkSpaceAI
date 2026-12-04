@@ -42,6 +42,8 @@ export type QuizProgress = {
 export type StudySet = {
   id: string;
   backendSetId?: string;
+  backendJobId?: string;
+  idempotencyKey?: string;
   backendStatus?: "READY" | "PARTIAL" | "REVIEW_REQUIRED" | "ERROR";
   practiceSessionId?: string;
   title: string;

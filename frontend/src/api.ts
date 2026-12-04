@@ -26,6 +26,13 @@ export type RuntimeStatus = {
   saved_locally?: boolean;
   offline_only?: boolean;
   gemini_scope?: "feature1";
+  study_queue?: {
+    mode: string;
+    redis_ok: boolean;
+    worker_alive: boolean;
+    active_workers: number;
+    queued_jobs: number;
+  };
   model_options?: string[];
   provider_options?: {
     id: "ollama" | "gemini";

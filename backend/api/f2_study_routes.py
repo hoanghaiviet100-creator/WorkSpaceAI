@@ -5,10 +5,12 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 from typing import Any, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from backend.api.identity import User, WorkspaceId
@@ -33,6 +35,11 @@ from backend.providers.f2_quiz_provider import DeterministicQuizProvider
 from backend.providers.f2_source_content_provider import SourceContentProvider
 from backend.providers.f2_study_provider import OllamaStudyProvider, StudyProviderError
 from backend.providers.llm_provider import llm_provider
+from backend.providers.study_queue import (
+    StudyQueueProtocol,
+    StudyQueueUnavailableError,
+    get_default_study_queue,
+)
 from backend.repositories.account_repository import workspace_directory
 from backend.repositories.f2_practice_repository import (
     FlashcardPracticeSession,
@@ -42,6 +49,8 @@ from backend.repositories.f2_practice_repository import (
 from backend.repositories.study_repository import (
     InMemoryStudyRepository,
     SQLiteStudyRepository,
+    StudyJobConflictError,
+    StudyJobData,
     StudySessionData,
     StudySetData,
     StudyStoreProtocol,
@@ -66,10 +75,19 @@ from backend.services.f2_study_draft_service import (
     F2StudyDraftService,
     StudyDraftError,
 )
+from backend.services.f2_study_job_service import (
+    build_default_study_provider,
+    canonical_request_payload_hash,
+    generate_and_validate_study_set,
+    make_new_study_job,
+    snapshot_digest,
+)
 from backend.services.f2_study_validation_service import (
     F2StudyValidationService,
     StudyValidationResult,
 )
+
+logger = logging.getLogger(__name__)
 
 # Re-export for clean test imports & backward compatibility
 InMemoryStudyStore = InMemoryStudyRepository
@@ -84,21 +102,7 @@ def _now_iso() -> str:
 
 
 def _snapshot_digest(repo: WorkspaceRepository, doc_ids: tuple[str, ...]) -> str:
-    rows = []
-    for doc_id in sorted(doc_ids):
-        doc = repo.documents.get(doc_id)
-        if doc is None:
-            rows.append({"doc_id": doc_id, "missing": True})
-        else:
-            rows.append(
-                {
-                    "doc_id": doc_id,
-                    "version": getattr(doc, "version_id", getattr(doc, "doc_version", "")),
-                    "hash": getattr(doc, "file_hash", getattr(doc, "doc_hash", "")),
-                }
-            )
-    payload = json.dumps(rows, sort_keys=True, ensure_ascii=True).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+    return snapshot_digest(repo, doc_ids)
 
 
 # ---------------------------------------------------------------------------
@@ -149,41 +153,7 @@ def default_provider_factory(
     Builds the active F2 generator strictly from `settings.llm_provider` (no silent cross-vendor fallback).
     Returns `(provider, engine_name, offline_extractive)`.
     """
-    mode = llm_provider.active_provider_mode()
-    if mode == "ollama":
-        effective_model = llm_provider.get_effective_ollama_model()
-        adapter = OllamaStudyProvider(
-            base_url=settings.ollama_base_url,
-            model=effective_model,
-            timeout_seconds=180.0,
-            num_ctx=max(settings.ollama_num_ctx, 6144),
-            keep_alive=settings.ollama_keep_alive,
-        )
-        return SourceContentProvider(adapter, study_format, style=style), "ollama", False
-    if mode == "gemini":
-        if not settings.gemini_api_key or not settings.gemini_api_key.strip():
-            raise StudyProviderError(
-                "PROVIDER_NOT_CONFIGURED",
-                "Chưa cấu hình GEMINI_API_KEY trên máy chủ.",
-            )
-        adapter = GeminiStudyProvider(
-            api_key=settings.gemini_api_key.strip(),
-            model=settings.gemini_model,
-        )
-        return SourceContentProvider(adapter, study_format, style=style), "gemini", False
-    if mode == "offline":
-        prov = (
-            DeterministicQuizProvider()
-            if study_format == "quiz"
-            else DeterministicFlashcardProvider()
-        )
-        return prov, "extractive", True
-    prov = (
-        DeterministicQuizProvider()
-        if study_format == "quiz"
-        else DeterministicFlashcardProvider()
-    )
-    return prov, "mock", False
+    return build_default_study_provider(study_format, style)
 
 
 def resolve_study_provider(
@@ -195,6 +165,13 @@ def resolve_study_provider(
     if callable(custom):
         return custom(study_format, style)
     return default_provider_factory(study_format, style)
+
+
+def resolve_study_queue(request: Request) -> StudyQueueProtocol:
+    custom = getattr(request.app.state, "study_queue", None)
+    if custom is not None:
+        return custom
+    return get_default_study_queue()
 
 
 def _hydrated_practice_service(
@@ -257,6 +234,7 @@ class GenerateStudySetRequest(StrictModel):
     language: Literal["vi", "en"] = "vi"
     style: Literal["learning", "cloze"] = "learning"
     title: str | None = None
+    idempotency_key: str | None = None
 
 
 class RenameStudySetRequest(StrictModel):
@@ -311,13 +289,20 @@ def _study_error_to_http(code: str, message: str) -> HTTPException:
         "PROVIDER_NOT_CONFIGURED",
         "PROVIDER_AUTH_FAILED",
         "PROVIDER_MODEL_NOT_FOUND",
+        "STUDY_QUEUE_UNAVAILABLE",
     ):
         status = 503
     elif code == "PROVIDER_RATE_LIMITED":
         status = 429
-    elif code in ("SOURCE_CHANGED", "RESOURCE_CHANGED", "ALREADY_SUBMITTED", "RESOURCE_NOT_READY"):
+    elif code in (
+        "SOURCE_CHANGED",
+        "RESOURCE_CHANGED",
+        "ALREADY_SUBMITTED",
+        "RESOURCE_NOT_READY",
+        "IDEMPOTENCY_CONFLICT",
+    ):
         status = 409
-    elif code in ("SESSION_NOT_FOUND", "SOURCE_NOT_FOUND", "UNSAFE_SOURCE_SCOPE"):
+    elif code in ("SESSION_NOT_FOUND", "SOURCE_NOT_FOUND", "UNSAFE_SOURCE_SCOPE", "JOB_NOT_FOUND"):
         status = 404
     elif code in (
         "INVALID_REQUEST",
@@ -410,6 +395,46 @@ def _serialize_set_public(
         "items": public_items,
         "created_at": record.created_at,
         "updated_at": record.updated_at,
+    }
+
+
+def _serialize_job_public(job: StudyJobData) -> dict[str, Any]:
+    """Serializes a Study job without leaking internal worker `attempt_token` fencing secrets."""
+    return {
+        "job_id": job.job_id,
+        "workspace_id": job.workspace_id,
+        "kind": job.kind,
+        "title": job.title,
+        "status": job.status,
+        "set_id": job.set_id,
+        "config": job.config,
+        "source_ids": list(job.source_ids),
+        "source_snapshot_digest": job.source_snapshot_digest,
+        "error_code": job.error_code,
+        "error_message": job.error_message,
+        "created_at": job.created_at,
+        "updated_at": job.updated_at,
+    }
+
+
+def _serialize_generate_async_payload(
+    job: StudyJobData,
+    record: StudySetData | None,
+    repo: WorkspaceRepository,
+) -> dict[str, Any]:
+    if job.status == "DONE" and record is not None:
+        message = record.validation.message
+    elif job.status == "FAILED":
+        message = job.error_message or "Tạo bộ học thất bại."
+    else:
+        message = "Đã đưa yêu cầu tạo bộ học vào hàng đợi xử lý."
+    return {
+        "status": job.status,
+        "message": message,
+        "job_id": job.job_id,
+        "set_id": job.set_id,
+        "job": _serialize_job_public(job),
+        "study_set": _serialize_set_public(record, repo) if record is not None else None,
     }
 
 
@@ -550,13 +575,58 @@ def prepare_study_sources(
     }
 
 
+@router.get("/health")
+def study_queue_health(
+    queue: StudyQueueProtocol = Depends(resolve_study_queue),
+) -> dict[str, Any]:
+    info = queue.health()
+    degraded = info.get("mode") == "rq_redis" and (
+        not info.get("redis_ok") or not info.get("worker_alive")
+    )
+    return {
+        "status": "degraded" if degraded else "ok",
+        **info,
+    }
+
+
+@router.get("/jobs")
+def list_study_jobs(
+    context: StudyRuntimeContext = Depends(resolve_study_context),
+    store: StudyStoreProtocol = Depends(get_study_store),
+) -> dict[str, Any]:
+    jobs = store.list_jobs(context.workspace_id, context.learner_id)
+    return {
+        "workspace_id": context.workspace_id,
+        "jobs": [_serialize_job_public(j) for j in jobs],
+    }
+
+
+@router.get("/jobs/{job_id}")
+def get_study_job(
+    job_id: str,
+    context: StudyRuntimeContext = Depends(resolve_study_context),
+    store: StudyStoreProtocol = Depends(get_study_store),
+) -> dict[str, Any]:
+    job = store.get_job(job_id, context.workspace_id, context.learner_id)
+    if job is None:
+        raise _study_error_to_http("JOB_NOT_FOUND", "Study job not found.")
+    record = store.get_set(job.set_id, context.workspace_id) if job.set_id else None
+    return {
+        "workspace_id": context.workspace_id,
+        "job": _serialize_job_public(job),
+        "study_set": _serialize_set_public(record, context.repository) if record is not None else None,
+    }
+
+
 @router.post("/sets/generate")
 def generate_study_set(
     req: GenerateStudySetRequest,
     request: Request,
+    idempotency_key_header: str | None = Header(default=None, alias="Idempotency-Key"),
     context: StudyRuntimeContext = Depends(resolve_study_context),
     store: StudyStoreProtocol = Depends(get_study_store),
-) -> dict[str, Any]:
+    queue: StudyQueueProtocol = Depends(resolve_study_queue),
+) -> Any:
     if any(doc_id not in context.allowed_doc_ids for doc_id in req.source_ids):
         raise _study_error_to_http("SOURCE_NOT_FOUND", "Source not found in this workspace.")
     try:
@@ -574,102 +644,147 @@ def generate_study_set(
     except SourcePreparationError as exc:
         raise _study_error_to_http(exc.code, str(exc)) from exc
 
+    if queue.is_enabled():
+        selected_doc_ids = prepared.selection.selected_doc_ids
+        digest = _snapshot_digest(context.repository, selected_doc_ids)
+        raw_key = (idempotency_key_header or req.idempotency_key or "").strip()
+        effective_key = raw_key or f"auto:{uuid4()}"
+        payload_hash = canonical_request_payload_hash(
+            kind=req.kind,
+            source_ids=selected_doc_ids,
+            count=req.count,
+            difficulty=req.difficulty,
+            focus=req.focus,
+            language=req.language,
+            style=req.style,
+            title=req.title,
+        )
+
+        if raw_key:
+            existing_by_key = store.get_job_by_idempotency_key(
+                context.workspace_id,
+                context.learner_id,
+                raw_key,
+            )
+            if existing_by_key is not None:
+                if existing_by_key.request_payload_hash != payload_hash:
+                    raise _study_error_to_http(
+                        "IDEMPOTENCY_CONFLICT",
+                        "Idempotency-Key đã được dùng cho yêu cầu có cấu hình khác.",
+                    )
+                if existing_by_key.status == "PENDING" and queue.is_healthy():
+                    try:
+                        queue.enqueue_study_job(context.workspace_id, existing_by_key.job_id)
+                    except StudyQueueUnavailableError as exc:
+                        logger.warning("Re-enqueue during idempotent retry failed: %s", exc)
+                set_record = (
+                    store.get_set(existing_by_key.set_id, context.workspace_id)
+                    if existing_by_key.set_id
+                    else None
+                )
+                return JSONResponse(
+                    status_code=202,
+                    content=_serialize_generate_async_payload(
+                        existing_by_key,
+                        set_record,
+                        context.repository,
+                    ),
+                )
+
+        if not queue.is_healthy():
+            raise _study_error_to_http(
+                "STUDY_QUEUE_UNAVAILABLE",
+                "Hàng đợi tạo bộ học (Redis) hiện chưa sẵn sàng. Vui lòng thử lại sau.",
+            )
+
+        candidate = make_new_study_job(
+            workspace_id=context.workspace_id,
+            learner_id=context.learner_id,
+            kind=req.kind,
+            title=req.title,
+            config={
+                "kind": req.kind,
+                "source_ids": list(selected_doc_ids),
+                "count": req.count,
+                "difficulty": req.difficulty,
+                "focus": req.focus,
+                "language": req.language,
+                "style": req.style,
+            },
+            request_payload_hash=payload_hash,
+            idempotency_key=effective_key,
+            source_ids=selected_doc_ids,
+            source_snapshot_digest=digest,
+        )
+        try:
+            job, created = store.enqueue_or_get_job(candidate)
+        except StudyJobConflictError as exc:
+            raise _study_error_to_http(exc.code, exc.message) from exc
+
+        if created:
+            try:
+                queue.enqueue_study_job(context.workspace_id, job.job_id)
+            except StudyQueueUnavailableError as exc:
+                logger.warning(
+                    "Committed PENDING study job %s but Redis enqueue failed (will reconcile): %s",
+                    job.job_id,
+                    exc,
+                )
+
+        set_record = store.get_set(job.set_id, context.workspace_id) if job.set_id else None
+        return JSONResponse(
+            status_code=202,
+            content=_serialize_generate_async_payload(job, set_record, context.repository),
+        )
+
     try:
-        provider, engine_name, offline_extractive = resolve_study_provider(request, req.kind, req.style)
-        if req.kind == "quiz":
-            generated = F2QuizService(provider).generate_quiz(prepared)
-            resource = generated.quiz
-        else:
-            generated = F2FlashcardService(provider).generate_flashcards(prepared)
-            resource = generated.deck
+        outcome = generate_and_validate_study_set(
+            workspace_id=context.workspace_id,
+            learner_id=context.learner_id,
+            repository=context.repository,
+            prepared=prepared,
+            provider_factory=lambda fmt, stl: resolve_study_provider(request, fmt, stl),
+            kind=req.kind,
+            count=req.count,
+            difficulty=req.difficulty,
+            focus=req.focus,
+            language=req.language,
+            style=req.style,
+            title=req.title,
+            source_snapshot_digest=_snapshot_digest(context.repository, prepared.selection.selected_doc_ids),
+        )
     except StudyProviderError as exc:
         raise _study_error_to_http(exc.code, str(exc)) from exc
     except (QuizGenerationError, FlashcardGenerationError) as exc:
         raise _study_error_to_http(exc.code, str(exc)) from exc
 
-    issues_list = [{"code": iss.code, "message": iss.message} for iss in generated.issues]
-    source_issues_list = [
-        {"code": iss.code, "message": iss.message, "doc_id": iss.doc_id}
-        for iss in generated.source_issues
-    ]
+    issues_list = list(outcome.generation_issues)
+    source_issues_list = list(outcome.source_issues)
 
-    if generated.status == "ERROR" or resource is None:
+    if outcome.record is None:
         if any("PROVIDER_" in (iss.get("code") or "") for iss in issues_list):
             code = next(iss["code"] for iss in issues_list if "PROVIDER_" in (iss.get("code") or ""))
             msg = next(iss["message"] for iss in issues_list if iss["code"] == code)
             raise _study_error_to_http(code, msg)
         return {
-            "status": generated.status,
-            "message": generated.message,
-            "engine": engine_name,
-            "offline_extractive": offline_extractive,
+            "status": outcome.status,
+            "message": outcome.message,
+            "engine": outcome.engine,
+            "offline_extractive": outcome.offline_extractive,
             "generation_issues": issues_list,
             "source_issues": source_issues_list,
             "study_set": None,
         }
 
-    validator = F2StudyValidationService(context.repository)
-    receipt = (
-        validator.validate_quiz(resource, workspace_id=context.workspace_id, context=context.to_source_context())
-        if isinstance(resource, QuizSet)
-        else validator.validate_flashcards(resource, workspace_id=context.workspace_id, context=context.to_source_context())
-    )
-
-    if any(it.support_status == "REJECTED" for it in receipt.items):
-        status: Literal["READY", "PARTIAL", "REVIEW_REQUIRED", "ERROR"] = "REVIEW_REQUIRED"
-    elif generated.status == "PARTIAL":
-        status = "PARTIAL"
-    elif receipt.release_ready:
-        status = "READY"
-    else:
-        status = "REVIEW_REQUIRED"
-
-    set_id = str(uuid4())
-    names = [context.repository.documents[doc_id].doc_name for doc_id in selection.selected_doc_ids[:2]
-             if doc_id in context.repository.documents]
-    kind_title = "Quiz" if req.kind == "quiz" else "Flashcards"
-    default_title = f"{kind_title} ({', '.join(names)})" if names else kind_title
-    record = StudySetData(
-        set_id=set_id,
-        workspace_id=context.workspace_id,
-        learner_id=context.learner_id,
-        title=(req.title or default_title).strip()[:120],
-        kind=req.kind,
-        status=status,
-        engine=engine_name,
-        offline_extractive=offline_extractive,
-        config={
-            "kind": req.kind,
-            "source_ids": list(selection.selected_doc_ids),
-            "count": req.count,
-            "difficulty": req.difficulty,
-            "focus": req.focus,
-            "language": req.language,
-            "style": req.style,
-        },
-        source_ids=selection.selected_doc_ids,
-        source_snapshot_digest=_snapshot_digest(context.repository, selection.selected_doc_ids),
-        resource=resource,
-        validation=receipt,
-        generation_issues=tuple(issues_list),
-        source_issues=tuple(source_issues_list),
-    )
-    store.save_set(record)
-
-    summary_msg = (
-        f"Đã tạo {len(receipt.items)}/{req.count} mục theo phần nguồn đủ điều kiện. {receipt.message}"
-        if generated.status == "PARTIAL"
-        else receipt.message
-    )
-
+    store.save_set(outcome.record)
     return {
-        "status": record.status,
-        "message": summary_msg,
-        "engine": engine_name,
-        "offline_extractive": offline_extractive,
+        "status": outcome.record.status,
+        "message": outcome.message,
+        "engine": outcome.engine,
+        "offline_extractive": outcome.offline_extractive,
         "generation_issues": issues_list,
         "source_issues": source_issues_list,
-        "study_set": _serialize_set_public(record, context.repository),
+        "study_set": _serialize_set_public(outcome.record, context.repository),
     }
 
 

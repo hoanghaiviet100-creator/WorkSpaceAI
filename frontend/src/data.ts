@@ -127,6 +127,7 @@ export type Message = {
   at: string;
   saved?: boolean;
   answerText?: string;
+  isSummary?: boolean;
   responseId?: string;
   groundingScore?: number;
   routeType?: RouteType;
