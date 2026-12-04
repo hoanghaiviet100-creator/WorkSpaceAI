@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
 import App from "./App";
 import Auth, { type AuthMode } from "./Auth";
+import { ResetPasswordScreen, UnverifiedScreen } from "./AccountSecurity";
 import {
   clearSession,
   hasSession,
   listNotes,
   exchangeOAuthCode,
   signOut,
+  verifyEmail,
   whoAmI,
   type StoredNote,
 } from "./api";
@@ -26,8 +28,17 @@ export default function AccountApp() {
   const [error, setError] = useState("");
   const [oauthError, setOauthError] = useState("");
   const [mode, setMode] = useState<AuthMode>("signin");
+  const [resetToken, setResetToken] = useState("");
+  const [unverified, setUnverified] = useState("");
+  const [notice, setNotice] = useState("");
   const load = async () => {
     const user = await whoAmI();
+    if (user.email_verification_required && user.email_verified === false) {
+      setUnverified(user.email ?? "");
+      setError("");
+      return;
+    }
+    setUnverified("");
     const notes = await listNotes();
     setError("");
     setAccount({ ...user, notes });
@@ -44,7 +55,28 @@ export default function AccountApp() {
     );
     const oauthCode = hashParams.get("oauth_code");
     const authError = hashParams.get("auth_error");
-    if (oauthCode) {
+    const resetLink = hashParams.get("reset_password");
+    const verifyLink = hashParams.get("verify_email");
+    const clearHash = () =>
+      window.history.replaceState(
+        null,
+        "",
+        window.location.pathname + window.location.search,
+      );
+    if (resetLink) {
+      clearHash();
+      setResetToken(resetLink);
+      setLoading(false);
+    } else if (verifyLink) {
+      clearHash();
+      setLoading(true);
+      void verifyEmail(verifyLink)
+        .then(() => setNotice("Email confirmed. You can continue."))
+        .catch((err) => setNotice(err.message))
+        .then(() => (hasSession() ? load() : undefined))
+        .catch(() => {})
+        .finally(() => setLoading(false));
+    } else if (oauthCode) {
       window.history.replaceState(
         null,
         "",
@@ -81,6 +113,25 @@ export default function AccountApp() {
     location.hash = "home";
   };
   if (loading) return <p role="status">Opening workspace…</p>;
+  if (resetToken)
+    return (
+      <ResetPasswordScreen
+        token={resetToken}
+        onDone={() => {
+          setResetToken("");
+          setMode("signin");
+        }}
+      />
+    );
+  if (unverified)
+    return (
+      <UnverifiedScreen
+        email={unverified}
+        notice={notice}
+        onRecheck={load}
+        onLogout={logout}
+      />
+    );
   if (error)
     return (
       <main>

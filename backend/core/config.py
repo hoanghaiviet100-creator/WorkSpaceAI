@@ -11,10 +11,18 @@ DEFAULT_OAUTH_TOKEN_SECRET = "workspaceai-local-oauth-secret-change-in-prod"
 MIN_OAUTH_TOKEN_SECRET_LENGTH = 32
 
 
+_APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
+
+
 @dataclass
 class Settings:
     # "production" enforces strict secret validation at startup.
-    app_env: str = os.getenv("APP_ENV", "development").strip().lower()
+    app_env: str = _APP_ENV
+    # Unverified password accounts may only reach /auth/* until they confirm their inbox.
+    # Defaults to on in production, off in development.
+    require_email_verification: bool = (
+        os.getenv("EMAIL_VERIFICATION_REQUIRED") or ("true" if _APP_ENV == "production" else "false")
+    ).strip().lower() == "true"
     # Trust X-Forwarded-For only when running behind a known reverse proxy (nginx).
     trust_proxy: bool = os.getenv("TRUST_PROXY", "false").lower() == "true"
     rate_limit_enabled: bool = os.getenv("RATE_LIMIT_ENABLED", "true").lower() == "true"

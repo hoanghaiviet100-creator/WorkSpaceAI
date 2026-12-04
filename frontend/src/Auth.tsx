@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, ArrowRight, Eye, EyeOff, Info } from "lucide-react";
 import {
   authenticate,
+  forgotPassword,
   getOAuthProviders,
   oauthStartUrl,
   type OAuthProvidersStatus,
@@ -152,6 +153,28 @@ export default function Auth({
     const first = Object.keys(next)[0];
     if (first) {
       (form.current?.elements.namedItem(first) as HTMLElement)?.focus();
+      return;
+    }
+    if (onAuthenticated && mode === "reset") {
+      if (busy) return;
+      setBusy(true);
+      try {
+        await forgotPassword(email);
+        setFeedback({
+          scope: "form",
+          title: "Check your email.",
+          detail:
+            "If an account exists for that address, a reset link is on its way. It expires in 15 minutes.",
+        });
+      } catch (error) {
+        setFeedback({
+          scope: "form",
+          title: "We could not send the reset link.",
+          detail: error instanceof Error ? error.message : "Try again.",
+        });
+      } finally {
+        setBusy(false);
+      }
       return;
     }
     if (onAuthenticated && mode !== "reset") {

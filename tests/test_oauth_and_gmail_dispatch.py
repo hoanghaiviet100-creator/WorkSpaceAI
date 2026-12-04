@@ -65,7 +65,7 @@ def test_google_oauth_authorizes_gmail_and_dispatches_via_backend(client, monkey
     monkeypatch.setattr(
         oauth_service,
         "exchange_code_and_fetch_profile",
-        lambda provider, code, callback_url, user_json=None: OAuthProfile(
+        lambda provider, code, callback_url, user_json=None, **_: OAuthProfile(
             provider="google",
             provider_user_id="g-user-1",
             email="student@gmail.com",
@@ -74,6 +74,7 @@ def test_google_oauth_authorizes_gmail_and_dispatches_via_backend(client, monkey
             refresh_token="refresh-xyz",
             scope="openid email profile https://www.googleapis.com/auth/gmail.send",
             expires_at=9999999999,
+            email_verified=True,
         ),
     )
     cb = client.get(f"/api/auth/oauth/google/callback?code=auth-code&state={state}", follow_redirects=False)
@@ -162,7 +163,7 @@ def test_facebook_and_apple_login_without_gmail_use_local_mock(client, monkeypat
     monkeypatch.setattr(
         oauth_service,
         "exchange_code_and_fetch_profile",
-        lambda provider, code, callback_url, user_json=None: OAuthProfile(
+        lambda provider, code, callback_url, user_json=None, **_: OAuthProfile(
             provider="facebook",
             provider_user_id="fb-99",
             email="fbuser@example.com",
@@ -186,7 +187,7 @@ def test_facebook_and_apple_login_without_gmail_use_local_mock(client, monkeypat
     monkeypatch.setattr(
         oauth_service,
         "exchange_code_and_fetch_profile",
-        lambda provider, code, callback_url, user_json=None: OAuthProfile(
+        lambda provider, code, callback_url, user_json=None, **_: OAuthProfile(
             provider="apple",
             provider_user_id="apple-sub-1",
             email="appleuser@example.com",

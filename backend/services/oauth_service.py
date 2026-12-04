@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import secrets
 from dataclasses import dataclass
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -11,7 +13,7 @@ from typing import Optional
 from urllib.parse import urlencode
 
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, utils
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa, utils
 import httpx
 
 from backend.core.config import settings
@@ -36,6 +38,8 @@ class OAuthProfile:
     refresh_token: str = ""
     scope: str = ""
     expires_at: int = 0
+    # True only when the provider itself asserts the address is verified.
+    email_verified: bool = False
 
 
 def _b64url(data: bytes) -> str:
@@ -51,6 +55,67 @@ def _decode_jwt_payload(jwt_token: str) -> dict:
         return json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         return {}
+
+
+def _is_true(value) -> bool:
+    return value is True or (isinstance(value, str) and value.lower() == "true")
+
+
+APPLE_ISSUER = "https://appleid.apple.com"
+APPLE_JWKS_URL = "https://appleid.apple.com/auth/keys"
+_jwks_cache: dict = {"keys": [], "fetched": 0.0}
+
+
+def _apple_jwks(force: bool = False) -> list[dict]:
+    if force or not _jwks_cache["keys"] or time.time() - _jwks_cache["fetched"] > 3600:
+        try:
+            resp = httpx.get(APPLE_JWKS_URL, timeout=10.0)
+            resp.raise_for_status()
+            _jwks_cache.update(keys=resp.json().get("keys", []), fetched=time.time())
+        except (httpx.HTTPError, ValueError) as exc:
+            raise OAuthError("Could not fetch Apple signing keys.") from exc
+    return _jwks_cache["keys"]
+
+
+def _b64url_decode(value: str) -> bytes:
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+
+def verify_apple_id_token(id_token: str, expected_nonce: str = "") -> dict:
+    """Verify an Apple identity token: RS256 signature, issuer, audience, expiry and nonce."""
+    parts = id_token.split(".")
+    if len(parts) != 3:
+        raise OAuthError("Apple identity token is malformed.")
+    try:
+        header = json.loads(_b64url_decode(parts[0]))
+        signature = _b64url_decode(parts[2])
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise OAuthError("Apple identity token is malformed.") from exc
+    if header.get("alg") != "RS256":
+        raise OAuthError("Apple identity token uses an unsupported algorithm.")
+    key = next((k for k in _apple_jwks() if k.get("kid") == header.get("kid")), None)
+    if key is None:  # keys may have rotated
+        key = next((k for k in _apple_jwks(force=True) if k.get("kid") == header.get("kid")), None)
+    if key is None or key.get("kty") != "RSA":
+        raise OAuthError("Apple identity token signing key is unknown.")
+    public_key = rsa.RSAPublicNumbers(
+        int.from_bytes(_b64url_decode(key["e"]), "big"), int.from_bytes(_b64url_decode(key["n"]), "big")
+    ).public_key()
+    try:
+        public_key.verify(signature, f"{parts[0]}.{parts[1]}".encode("ascii"), padding.PKCS1v15(), hashes.SHA256())
+    except Exception as exc:
+        raise OAuthError("Apple identity token signature is invalid.") from exc
+    claims = _decode_jwt_payload(id_token)
+    if claims.get("iss") != APPLE_ISSUER:
+        raise OAuthError("Apple identity token has the wrong issuer.")
+    aud = claims.get("aud")
+    if settings.apple_client_id.strip() not in (aud if isinstance(aud, list) else [aud]):
+        raise OAuthError("Apple identity token has the wrong audience.")
+    if int(claims.get("exp") or 0) <= int(time.time()):
+        raise OAuthError("Apple identity token has expired.")
+    if expected_nonce and not secrets.compare_digest(str(claims.get("nonce") or ""), expected_nonce):
+        raise OAuthError("Apple identity token nonce mismatch.")
+    return claims
 
 
 def oauth_providers_status() -> dict[str, dict[str, bool]]:
@@ -76,7 +141,18 @@ def oauth_providers_status() -> dict[str, dict[str, bool]]:
     }
 
 
-def build_authorize_url(provider: str, state: str, callback_url: str) -> str:
+def new_pkce_pair() -> tuple[str, str]:
+    """Return (code_verifier, S256 code_challenge) per RFC 7636."""
+    verifier = secrets.token_urlsafe(64)
+    return verifier, _b64url(hashlib.sha256(verifier.encode("ascii")).digest())
+
+
+def new_nonce() -> str:
+    return secrets.token_urlsafe(32)
+
+
+def build_authorize_url(provider: str, state: str, callback_url: str,
+                        code_challenge: str = "", nonce: str = "") -> str:
     if provider == "google":
         params = {
             "client_id": settings.google_client_id.strip(),
@@ -88,6 +164,8 @@ def build_authorize_url(provider: str, state: str, callback_url: str) -> str:
             "include_granted_scopes": "true",
             "state": state,
         }
+        if code_challenge:
+            params.update(code_challenge=code_challenge, code_challenge_method="S256")
         return f"https://accounts.google.com/o/oauth2/v2/auth?{urlencode(params)}"
 
     if provider == "facebook":
@@ -109,6 +187,8 @@ def build_authorize_url(provider: str, state: str, callback_url: str) -> str:
             "scope": "name email",
             "state": state,
         }
+        if nonce:
+            params["nonce"] = nonce
         return f"https://appleid.apple.com/auth/authorize?{urlencode(params)}"
 
     raise OAuthError(f"Unsupported OAuth provider: {provider}")
@@ -143,6 +223,8 @@ def exchange_code_and_fetch_profile(
     code: str,
     callback_url: str,
     user_json: Optional[str] = None,
+    code_verifier: str = "",
+    nonce: str = "",
 ) -> OAuthProfile:
     now = int(time.time())
     with httpx.Client(timeout=20.0) as client:
@@ -155,6 +237,7 @@ def exchange_code_and_fetch_profile(
                     "client_secret": settings.google_client_secret.strip(),
                     "redirect_uri": callback_url,
                     "grant_type": "authorization_code",
+                    **({"code_verifier": code_verifier} if code_verifier else {}),
                 },
             )
             if tok_resp.status_code >= 400:
@@ -183,6 +266,7 @@ def exchange_code_and_fetch_profile(
                 refresh_token=str(tok.get("refresh_token") or ""),
                 scope=str(tok.get("scope") or ""),
                 expires_at=now + int(tok.get("expires_in") or 3600),
+                email_verified=_is_true(info.get("email_verified")),
             )
 
         if provider == "facebook":
@@ -236,7 +320,7 @@ def exchange_code_and_fetch_profile(
             if tok_resp.status_code >= 400:
                 raise OAuthError("Apple token exchange failed.")
             tok = tok_resp.json()
-            claims = _decode_jwt_payload(str(tok.get("id_token") or ""))
+            claims = verify_apple_id_token(str(tok.get("id_token") or ""), nonce)
             sub = str(claims.get("sub") or "")
             if not sub:
                 raise OAuthError("Apple identity token did not include a subject.")
@@ -259,6 +343,7 @@ def exchange_code_and_fetch_profile(
                 access_token=str(tok.get("access_token") or ""),
                 refresh_token=str(tok.get("refresh_token") or ""),
                 expires_at=now + int(tok.get("expires_in") or 3600),
+                email_verified=bool(claims.get("email")) and _is_true(claims.get("email_verified")),
             )
 
     raise OAuthError(f"Unsupported OAuth provider: {provider}")

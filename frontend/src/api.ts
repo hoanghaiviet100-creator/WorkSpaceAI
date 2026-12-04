@@ -94,7 +94,27 @@ export const whoAmI = () =>
     email?: string;
     auth_providers?: string[];
     gmail_send_authorized?: boolean;
+    email_verified?: boolean;
+    email_verification_required?: boolean;
   }>("/auth/me");
+export const verifyEmail = (token: string) =>
+  request("/auth/verify-email", json({ token }));
+export const resendVerification = () =>
+  request("/auth/resend-verification", json({}));
+export const forgotPassword = (email: string) =>
+  request("/auth/forgot-password", json({ email }));
+export const resetPassword = (token: string, password: string) =>
+  request("/auth/reset-password", json({ token, password }));
+export async function changePassword(
+  currentPassword: string,
+  newPassword: string,
+) {
+  const result = await request<{ token: string }>(
+    "/auth/change-password",
+    json({ current_password: currentPassword, new_password: newPassword }),
+  );
+  setSessionToken(result.token, true);
+}
 export type OAuthProvidersStatus = {
   google: { configured: boolean };
   facebook: { configured: boolean };
@@ -158,7 +178,8 @@ export async function request<T>(
           : typeof detailObj?.message === "string"
             ? detailObj.message
             : `Server request failed (${response.status}).`;
-      const code = typeof detailObj?.code === "string" ? detailObj.code : undefined;
+      const code =
+        typeof detailObj?.code === "string" ? detailObj.code : undefined;
       throw new ApiError(detail, response.status, code);
     }
     if (!data || typeof data !== "object")
